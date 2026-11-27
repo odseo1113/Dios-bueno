@@ -13,7 +13,10 @@ from database import (
     conectar,
     eliminar_cliente,
     guardar_estado,
-    obtener_estado
+    obtener_estado,
+    obtener_negocio_por_numero_destino,
+    guardar_cita,
+    obtener_negocio_por_cliente,
 )
 
 import os
@@ -24,6 +27,16 @@ print("🚀 VERSION FINAL PRODUCCION")
 print("🔥 BOT VENTAS + CITAS ACTIVADO")
 
 main = Blueprint('main', __name__)
+
+
+def _resolver_business_id_desde_tipo(tipo_valor):
+    if not tipo_valor:
+        return None
+    negocio_info = obtener_negocio_por_numero_destino(tipo_valor)
+    if negocio_info and negocio_info.get("business_id") is not None:
+        return negocio_info["business_id"]
+    return None
+
 
 # =========================
 # 🔹 BASICO
@@ -83,11 +96,14 @@ def registro():
     if not numero_twilio:
         return "❌ No hay números disponibles"
 
+    business_id = _resolver_business_id_desde_tipo(numero_twilio)
+
     crear_cuenta(
         username,
         password,
         numero_twilio,
-        numero_cliente
+        numero_cliente,
+        business_id=business_id
     )
 
     # =========================
@@ -103,25 +119,29 @@ def registro():
         "2️⃣ Precios\n"
         "3️⃣ Agendar cita\n"
         "4️⃣ Ubicación\n\n"
-        "Responde con el número 👇"
+        "Responde con el número 👇",
+        business_id=business_id
     )
 
     guardar_respuesta(
         numero_twilio,
         "1",
-        "📋 Nuestros servicios disponibles"
+        "📋 Nuestros servicios disponibles",
+        business_id=business_id
     )
 
     guardar_respuesta(
         numero_twilio,
         "2",
-        "💰 Consulta nuestros precios"
+        "💰 Consulta nuestros precios",
+        business_id=business_id
     )
 
     guardar_respuesta(
         numero_twilio,
         "4",
-        "📍 Estamos disponibles hoy"
+        "📍 Estamos disponibles hoy",
+        business_id=business_id
     )
 
     return f"""
@@ -170,6 +190,11 @@ def login():
 
     if tipo:
         session["tipo"] = tipo
+        business_id = _resolver_business_id_desde_tipo(tipo)
+        if business_id is not None:
+            session["business_id"] = business_id
+        else:
+            session.pop("business_id", None)
         return redirect("/panel")
 
     return "❌ Credenciales incorrectas"
@@ -191,6 +216,9 @@ def panel():
         return redirect("/login")
 
     tipo = session["tipo"]
+    business_id = session.get("business_id")
+    if business_id is None:
+        business_id = _resolver_business_id_desde_tipo(tipo)
 
     conn = conectar()
     cursor = conn.cursor()
@@ -199,12 +227,18 @@ def panel():
     # 🔥 MENSAJES
     # =========================
     try:
-
-        cursor.execute("""
-            SELECT COUNT(*)
-            FROM usuarios
-            WHERE tipo = %s
-        """, (tipo,))
+        if business_id is not None:
+            cursor.execute("""
+                SELECT COUNT(*)
+                FROM usuarios
+                WHERE business_id = %s OR tipo = %s
+            """, (business_id, tipo))
+        else:
+            cursor.execute("""
+                SELECT COUNT(*)
+                FROM usuarios
+                WHERE tipo = %s
+            """, (tipo,))
 
         total_mensajes = cursor.fetchone()[0]
 
@@ -215,12 +249,18 @@ def panel():
     # 🔥 CLIENTES
     # =========================
     try:
-
-        cursor.execute("""
-            SELECT COUNT(*)
-            FROM clientes
-            WHERE tipo = %s
-        """, (tipo,))
+        if business_id is not None:
+            cursor.execute("""
+                SELECT COUNT(*)
+                FROM clientes
+                WHERE business_id = %s OR tipo = %s
+            """, (business_id, tipo))
+        else:
+            cursor.execute("""
+                SELECT COUNT(*)
+                FROM clientes
+                WHERE tipo = %s
+            """, (tipo,))
 
         total_clientes = cursor.fetchone()[0]
 
@@ -231,12 +271,18 @@ def panel():
     # 🔥 CITAS
     # =========================
     try:
-
-        cursor.execute("""
-            SELECT COUNT(*)
-            FROM citas
-            WHERE negocio = %s
-        """, (tipo,))
+        if business_id is not None:
+            cursor.execute("""
+                SELECT COUNT(*)
+                FROM citas
+                WHERE business_id = %s OR negocio = %s
+            """, (business_id, tipo))
+        else:
+            cursor.execute("""
+                SELECT COUNT(*)
+                FROM citas
+                WHERE negocio = %s
+            """, (tipo,))
 
         total_citas = cursor.fetchone()[0]
 
@@ -379,18 +425,28 @@ def ver_clientes():
         return redirect("/login")
 
     tipo = session["tipo"]
+    business_id = session.get("business_id")
+    if business_id is None:
+        business_id = _resolver_business_id_desde_tipo(tipo)
 
     conn = conectar()
     cursor = conn.cursor()
 
     try:
-
-        cursor.execute("""
-            SELECT numero
-            FROM clientes
-            WHERE tipo = %s
-            ORDER BY id DESC
-        """, (tipo,))
+        if business_id is not None:
+            cursor.execute("""
+                SELECT numero
+                FROM clientes
+                WHERE business_id = %s OR tipo = %s
+                ORDER BY id DESC
+            """, (business_id, tipo))
+        else:
+            cursor.execute("""
+                SELECT numero
+                FROM clientes
+                WHERE tipo = %s
+                ORDER BY id DESC
+            """, (tipo,))
 
         datos = cursor.fetchall()
 
@@ -452,30 +508,33 @@ def webhook():
         print("🔥 WEBHOOK HIT")
         print(f"📩 MSG: {incoming_msg}")
 
-        from database import (
-            guardar_cita,
-            obtener_negocio_por_cliente
-        )
-
         # =========================
         # 🔥 NEGOCIO
         # =========================
-        negocio = obtener_negocio_por_cliente(user_number)
+        negocio_info = obtener_negocio_por_numero_destino(numero_twilio) if numero_twilio else None
+        business_id = negocio_info.get("business_id") if negocio_info else None
 
-        if not negocio:
-            negocio = numero_twilio
+        if negocio_info and negocio_info.get("whatsapp_number"):
+            negocio = negocio_info["whatsapp_number"]
+        else:
+            negocio = obtener_negocio_por_cliente(user_number, business_id=business_id)
+            if not negocio:
+                negocio = numero_twilio
+            if business_id is None and negocio:
+                business_id = _resolver_business_id_desde_tipo(negocio)
 
-        print(f"🏢 NEGOCIO: {negocio}")
+        print(f"🏢 NEGOCIO: {negocio} | business_id: {business_id}")
 
         # =========================
         # 🔥 GUARDAR
         # =========================
-        registrar_cliente(user_number, negocio)
+        registrar_cliente(user_number, negocio, business_id=business_id)
 
         guardar_usuario(
             user_number,
             incoming_msg,
-            negocio
+            negocio,
+            business_id=business_id
         )
 
         resp = MessagingResponse()
@@ -484,19 +543,20 @@ def webhook():
         # =========================
         # 🔥 ESTADO DB
         # =========================
-        estado = obtener_estado(user_number)
+        estado = obtener_estado(user_number, business_id=business_id)
 
         # =========================
         # 🔥 CONFIRMAR CITA
         # =========================
         if estado == "esperando_fecha":
 
-            guardar_estado(user_number, "")
+            guardar_estado(user_number, "", business_id=business_id)
 
             guardar_cita(
                 user_number,
                 negocio,
-                incoming_msg
+                incoming_msg,
+                business_id=business_id
             )
 
             msg.body(
@@ -514,7 +574,8 @@ def webhook():
 
             guardar_estado(
                 user_number,
-                "esperando_fecha"
+                "esperando_fecha",
+                business_id=business_id
             )
 
             msg.body(
@@ -530,14 +591,16 @@ def webhook():
         # =========================
         respuesta = obtener_respuesta(
             negocio,
-            incoming_msg
+            incoming_msg,
+            business_id=business_id
         )
 
         if not respuesta:
 
             respuesta = obtener_respuesta(
                 negocio,
-                "hola"
+                "hola",
+                business_id=business_id
             )
 
         if not respuesta:
@@ -569,18 +632,28 @@ def ver_citas():
         return redirect("/login")
 
     tipo = session["tipo"]
+    business_id = session.get("business_id")
+    if business_id is None:
+        business_id = _resolver_business_id_desde_tipo(tipo)
 
     conn = conectar()
     cursor = conn.cursor()
 
     try:
-
-        cursor.execute("""
-            SELECT cliente, fecha, estado, creado
-            FROM citas
-            WHERE negocio = %s
-            ORDER BY creado DESC
-        """, (tipo,))
+        if business_id is not None:
+            cursor.execute("""
+                SELECT cliente, fecha, estado, creado
+                FROM citas
+                WHERE business_id = %s OR negocio = %s
+                ORDER BY creado DESC
+            """, (business_id, tipo))
+        else:
+            cursor.execute("""
+                SELECT cliente, fecha, estado, creado
+                FROM citas
+                WHERE negocio = %s
+                ORDER BY creado DESC
+            """, (tipo,))
 
         datos = cursor.fetchall()
 
@@ -625,10 +698,13 @@ def ver_respuestas():
         return redirect("/login")
 
     numero = str(session["tipo"]).strip()
+    business_id = session.get("business_id")
+    if business_id is None:
+        business_id = _resolver_business_id_desde_tipo(numero)
 
     print(f"🔥 SESSION TIPO: {numero}")
 
-    datos = obtener_respuestas(numero)
+    datos = obtener_respuestas(numero, business_id=business_id)
 
     print(f"🔥 RESPUESTAS ENCONTRADAS: {datos}")
 
@@ -716,6 +792,9 @@ def agregar():
         return redirect("/login")
 
     numero = session["tipo"]
+    business_id = session.get("business_id")
+    if business_id is None:
+        business_id = _resolver_business_id_desde_tipo(numero)
 
     palabra = request.args.get("palabra")
     respuesta = request.args.get("respuesta")
@@ -726,7 +805,8 @@ def agregar():
     guardar_respuesta(
         numero,
         palabra.lower().strip(),
-        respuesta
+        respuesta,
+        business_id=business_id
     )
 
     return redirect("/respuestas")
@@ -741,10 +821,13 @@ def editar_form():
         return redirect("/login")
 
     numero = session["tipo"]
+    business_id = session.get("business_id")
+    if business_id is None:
+        business_id = _resolver_business_id_desde_tipo(numero)
 
     palabra = request.args.get("palabra")
 
-    datos = obtener_respuestas(numero)
+    datos = obtener_respuestas(numero, business_id=business_id)
 
     respuesta_actual = ""
 
@@ -792,6 +875,9 @@ def editar():
         return redirect("/login")
 
     numero = session["tipo"]
+    business_id = session.get("business_id")
+    if business_id is None:
+        business_id = _resolver_business_id_desde_tipo(numero)
 
     palabra = request.args.get("palabra")
     respuesta = request.args.get("respuesta")
@@ -799,12 +885,13 @@ def editar():
     if not palabra or not respuesta:
         return "❌ Faltan datos"
 
-    eliminar_respuesta(numero, palabra)
+    eliminar_respuesta(numero, palabra, business_id=business_id)
 
     guardar_respuesta(
         numero,
         palabra.lower().strip(),
-        respuesta
+        respuesta,
+        business_id=business_id
     )
 
     return redirect("/respuestas")
@@ -819,12 +906,16 @@ def eliminar():
         return redirect("/login")
 
     numero = session["tipo"]
+    business_id = session.get("business_id")
+    if business_id is None:
+        business_id = _resolver_business_id_desde_tipo(numero)
 
     palabra = request.args.get("palabra")
 
     eliminar_respuesta(
         numero,
-        palabra
+        palabra,
+        business_id=business_id
     )
 
     return redirect("/respuestas")
