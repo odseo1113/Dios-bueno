@@ -1,12 +1,9 @@
+import os
 import psycopg2
 
 
 def conectar():
-
-    import os
-
     try:
-
         DATABASE_URL = os.getenv("DATABASE_URL")
 
         if not DATABASE_URL:
@@ -19,9 +16,7 @@ def conectar():
         return conn
 
     except Exception as e:
-
         print("❌ ERROR CONEXIÓN DB:", e)
-
         raise e
 
 
@@ -29,7 +24,6 @@ def conectar():
 # 🔥 LIMPIAR TEXTO
 # =========================
 def limpiar(texto):
-
     if not texto:
         return ""
 
@@ -40,31 +34,124 @@ def limpiar(texto):
 # 🔥 NORMALIZAR NUMERO
 # =========================
 def normalizar_numero(numero):
-
     if not numero:
         return ""
 
-    return numero.replace(
-        "whatsapp:",
-        ""
-    ).replace(
-        "+",
-        ""
-    ).replace(
-        " ",
-        ""
-    ).strip()
+    return (
+        str(numero)
+        .replace("whatsapp:", "")
+        .replace("+", "")
+        .replace(" ", "")
+        .strip()
+    )
+
+
+# =========================
+# 🔥 RESOLVER NEGOCIO
+# =========================
+def obtener_negocio_por_numero_destino(numero_destino):
+    numero = normalizar_numero(numero_destino)
+    if not numero:
+        return None
+
+    conn = conectar()
+    cursor = conn.cursor()
+
+    try:
+        cursor.execute("""
+            SELECT id, name, tipo, whatsapp_number, active
+            FROM businesses
+            WHERE whatsapp_number = %s
+            AND active = TRUE
+            LIMIT 1
+        """, (numero,))
+        fila = cursor.fetchone()
+
+        if fila:
+            return {
+                "id": fila[0],
+                "business_id": fila[0],
+                "name": fila[1],
+                "tipo": fila[2],
+                "whatsapp_number": fila[3],
+                "active": fila[4],
+            }
+
+        cursor.execute("""
+            SELECT id, numero, en_uso
+            FROM numeros_twilio
+            WHERE numero = %s
+            LIMIT 1
+        """, (numero,))
+        nt = cursor.fetchone()
+
+        if nt:
+            return {
+                "id": None,
+                "business_id": None,
+                "name": None,
+                "tipo": numero,
+                "whatsapp_number": nt[1],
+                "active": True,
+            }
+
+        return None
+    finally:
+        conn.close()
+
+
+def obtener_negocio_por_id(business_id):
+    if not business_id:
+        return None
+
+    conn = conectar()
+    cursor = conn.cursor()
+
+    try:
+        cursor.execute("""
+            SELECT id, name, tipo, whatsapp_number, active
+            FROM businesses
+            WHERE id = %s
+            LIMIT 1
+        """, (business_id,))
+        fila = cursor.fetchone()
+
+        if not fila:
+            return None
+
+        return {
+            "id": fila[0],
+            "business_id": fila[0],
+            "name": fila[1],
+            "tipo": fila[2],
+            "whatsapp_number": fila[3],
+            "active": fila[4],
+        }
+    finally:
+        conn.close()
 
 
 # =========================
 # 🔥 INIT DB
 # =========================
 def init_db():
-
     conn = conectar()
     cursor = conn.cursor()
 
     try:
+        # =========================
+        # 🔥 NEGOCIOS (MULTINEGOCIO)
+        # =========================
+        cursor.execute("""
+        CREATE TABLE IF NOT EXISTS businesses (
+            id SERIAL PRIMARY KEY,
+            name TEXT NOT NULL,
+            tipo TEXT NOT NULL,
+            whatsapp_number TEXT UNIQUE NOT NULL,
+            active BOOLEAN DEFAULT TRUE,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+        """)
 
         # =========================
         # 🔥 USUARIOS
@@ -115,14 +202,11 @@ def init_db():
         """)
 
         try:
-
             cursor.execute("""
                 ALTER TABLE cuentas
                 ADD COLUMN numero_cliente TEXT
             """)
-
         except Exception:
-
             conn.rollback()
             cursor = conn.cursor()
 
@@ -161,26 +245,39 @@ def init_db():
         )
         """)
 
-        conn.commit()
+        # =========================
+        # 🔥 COLUMNAS E INDICES MULTINEGOCIO
+        # =========================
+        for tabla in ("usuarios", "clientes", "respuestas", "citas", "estados", "cuentas"):
+            cursor.execute(f"""
+                ALTER TABLE {tabla}
+                ADD COLUMN IF NOT EXISTS business_id INTEGER REFERENCES businesses(id)
+            """)
 
+        cursor.execute("""
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_clientes_business_numero
+            ON clientes(business_id, numero)
+        """)
+        cursor.execute("""
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_estados_business_numero
+            ON estados(business_id, numero)
+        """)
+
+        conn.commit()
         print("✅ DB OK")
 
     except Exception as e:
-
         conn.rollback()
-
         print("❌ ERROR init_db:", e)
 
     finally:
-
         conn.close()
 
 
 # =========================
 # 🔥 GUARDAR MENSAJE
 # =========================
-def guardar_usuario(numero, mensaje, tipo):
-
+def guardar_usuario(numero, mensaje, tipo, business_id=None):
     numero = normalizar_numero(numero)
     tipo = normalizar_numero(tipo)
 
@@ -191,13 +288,15 @@ def guardar_usuario(numero, mensaje, tipo):
         INSERT INTO usuarios (
             numero,
             mensaje,
-            tipo
+            tipo,
+            business_id
         )
-        VALUES (%s, %s, %s)
+        VALUES (%s, %s, %s, %s)
     """, (
         numero,
         mensaje,
-        tipo
+        tipo,
+        business_id
     ))
 
     conn.commit()
@@ -207,29 +306,47 @@ def guardar_usuario(numero, mensaje, tipo):
 # =========================
 # 🔥 REGISTRAR CLIENTE
 # =========================
-def registrar_cliente(numero, tipo):
-
+def registrar_cliente(numero, tipo, business_id=None):
     numero = normalizar_numero(numero)
     tipo = normalizar_numero(tipo)
 
     conn = conectar()
     cursor = conn.cursor()
 
-    cursor.execute("""
-        INSERT INTO clientes (
+    if business_id is not None:
+        cursor.execute("""
+            INSERT INTO clientes (
+                numero,
+                tipo,
+                business_id
+            )
+            VALUES (%s, %s, %s)
+
+            ON CONFLICT (business_id, numero)
+
+            DO UPDATE SET
+                tipo = EXCLUDED.tipo
+        """, (
+            numero,
+            tipo,
+            business_id
+        ))
+    else:
+        cursor.execute("""
+            INSERT INTO clientes (
+                numero,
+                tipo
+            )
+            VALUES (%s, %s)
+
+            ON CONFLICT (numero)
+
+            DO UPDATE SET
+                tipo = EXCLUDED.tipo
+        """, (
             numero,
             tipo
-        )
-        VALUES (%s, %s)
-
-        ON CONFLICT (numero)
-
-        DO UPDATE SET
-            tipo = EXCLUDED.tipo
-    """, (
-        numero,
-        tipo
-    ))
+        ))
 
     conn.commit()
     conn.close()
@@ -238,29 +355,39 @@ def registrar_cliente(numero, tipo):
 # =========================
 # 🔥 GUARDAR RESPUESTA
 # =========================
-def guardar_respuesta(tipo, palabra, respuesta):
-
+def guardar_respuesta(tipo, palabra, respuesta, business_id=None):
     tipo = normalizar_numero(tipo)
     palabra = limpiar(palabra)
 
     conn = conectar()
     cursor = conn.cursor()
 
-    cursor.execute("""
-        SELECT id
-        FROM respuestas
-        WHERE TRIM(LOWER(tipo)) = TRIM(LOWER(%s))
-        AND TRIM(LOWER(palabra)) = TRIM(LOWER(%s))
-        LIMIT 1
-    """, (
-        tipo,
-        palabra
-    ))
+    if business_id is not None:
+        cursor.execute("""
+            SELECT id
+            FROM respuestas
+            WHERE business_id = %s
+            AND TRIM(LOWER(palabra)) = TRIM(LOWER(%s))
+            LIMIT 1
+        """, (
+            business_id,
+            palabra
+        ))
+    else:
+        cursor.execute("""
+            SELECT id
+            FROM respuestas
+            WHERE TRIM(LOWER(tipo)) = TRIM(LOWER(%s))
+            AND TRIM(LOWER(palabra)) = TRIM(LOWER(%s))
+            LIMIT 1
+        """, (
+            tipo,
+            palabra
+        ))
 
     existe = cursor.fetchone()
 
     if existe:
-
         cursor.execute("""
             UPDATE respuestas
             SET respuesta = %s
@@ -269,20 +396,20 @@ def guardar_respuesta(tipo, palabra, respuesta):
             respuesta,
             existe[0]
         ))
-
     else:
-
         cursor.execute("""
             INSERT INTO respuestas (
                 tipo,
                 palabra,
-                respuesta
+                respuesta,
+                business_id
             )
-            VALUES (%s, %s, %s)
+            VALUES (%s, %s, %s, %s)
         """, (
             tipo,
             palabra,
-            respuesta
+            respuesta,
+            business_id
         ))
 
     conn.commit()
@@ -292,48 +419,65 @@ def guardar_respuesta(tipo, palabra, respuesta):
 # =========================
 # 🔥 OBTENER RESPUESTA
 # =========================
-def obtener_respuesta(tipo, mensaje):
-
+def obtener_respuesta(tipo, mensaje, business_id=None):
     tipo = normalizar_numero(tipo)
     mensaje = limpiar(mensaje)
 
     conn = conectar()
     cursor = conn.cursor()
 
-    # =========================
-    # 🔥 BUSQUEDA EXACTA
-    # =========================
-    cursor.execute("""
-        SELECT respuesta
-        FROM respuestas
-        WHERE TRIM(LOWER(tipo)) = TRIM(LOWER(%s))
-        AND TRIM(LOWER(palabra)) = TRIM(LOWER(%s))
-        LIMIT 1
-    """, (
-        tipo,
-        mensaje
-    ))
+    if business_id is not None:
+        cursor.execute("""
+            SELECT respuesta
+            FROM respuestas
+            WHERE business_id = %s
+            AND TRIM(LOWER(palabra)) = TRIM(LOWER(%s))
+            LIMIT 1
+        """, (
+            business_id,
+            mensaje
+        ))
+        resultado = cursor.fetchone()
 
-    resultado = cursor.fetchone()
-
-    # =========================
-    # 🔥 BUSQUEDA PARCIAL
-    # =========================
-    if not resultado:
-
+        if not resultado:
+            cursor.execute("""
+                SELECT respuesta
+                FROM respuestas
+                WHERE business_id = %s
+                AND %s ILIKE '%%' || palabra || '%%'
+                ORDER BY LENGTH(palabra) DESC
+                LIMIT 1
+            """, (
+                business_id,
+                mensaje
+            ))
+            resultado = cursor.fetchone()
+    else:
         cursor.execute("""
             SELECT respuesta
             FROM respuestas
             WHERE TRIM(LOWER(tipo)) = TRIM(LOWER(%s))
-            AND %s ILIKE '%%' || palabra || '%%'
-            ORDER BY LENGTH(palabra) DESC
+            AND TRIM(LOWER(palabra)) = TRIM(LOWER(%s))
             LIMIT 1
         """, (
             tipo,
             mensaje
         ))
-
         resultado = cursor.fetchone()
+
+        if not resultado:
+            cursor.execute("""
+                SELECT respuesta
+                FROM respuestas
+                WHERE TRIM(LOWER(tipo)) = TRIM(LOWER(%s))
+                AND %s ILIKE '%%' || palabra || '%%'
+                ORDER BY LENGTH(palabra) DESC
+                LIMIT 1
+            """, (
+                tipo,
+                mensaje
+            ))
+            resultado = cursor.fetchone()
 
     conn.close()
 
@@ -343,8 +487,7 @@ def obtener_respuesta(tipo, mensaje):
 # =========================
 # 🔥 GUARDAR CITA
 # =========================
-def guardar_cita(cliente, negocio, fecha):
-
+def guardar_cita(cliente, negocio, fecha, business_id=None):
     cliente = normalizar_numero(cliente)
     negocio = normalizar_numero(negocio)
 
@@ -355,13 +498,15 @@ def guardar_cita(cliente, negocio, fecha):
         INSERT INTO citas (
             cliente,
             negocio,
-            fecha
+            fecha,
+            business_id
         )
-        VALUES (%s, %s, %s)
+        VALUES (%s, %s, %s, %s)
     """, (
         cliente,
         negocio,
-        fecha
+        fecha,
+        business_id
     ))
 
     conn.commit()
@@ -371,28 +516,46 @@ def guardar_cita(cliente, negocio, fecha):
 # =========================
 # 🔥 GUARDAR ESTADO
 # =========================
-def guardar_estado(numero, estado):
-
+def guardar_estado(numero, estado, business_id=None):
     numero = normalizar_numero(numero)
 
     conn = conectar()
     cursor = conn.cursor()
 
-    cursor.execute("""
-        INSERT INTO estados (
+    if business_id is not None:
+        cursor.execute("""
+            INSERT INTO estados (
+                numero,
+                estado,
+                business_id
+            )
+            VALUES (%s, %s, %s)
+
+            ON CONFLICT (business_id, numero)
+
+            DO UPDATE SET
+                estado = EXCLUDED.estado
+        """, (
+            numero,
+            estado,
+            business_id
+        ))
+    else:
+        cursor.execute("""
+            INSERT INTO estados (
+                numero,
+                estado
+            )
+            VALUES (%s, %s)
+
+            ON CONFLICT (numero)
+
+            DO UPDATE SET
+                estado = EXCLUDED.estado
+        """, (
             numero,
             estado
-        )
-        VALUES (%s, %s)
-
-        ON CONFLICT (numero)
-
-        DO UPDATE SET
-            estado = EXCLUDED.estado
-    """, (
-        numero,
-        estado
-    ))
+        ))
 
     conn.commit()
     conn.close()
@@ -401,19 +564,27 @@ def guardar_estado(numero, estado):
 # =========================
 # 🔥 OBTENER ESTADO
 # =========================
-def obtener_estado(numero):
-
+def obtener_estado(numero, business_id=None):
     numero = normalizar_numero(numero)
 
     conn = conectar()
     cursor = conn.cursor()
 
-    cursor.execute("""
-        SELECT estado
-        FROM estados
-        WHERE numero = %s
-        LIMIT 1
-    """, (numero,))
+    if business_id is not None:
+        cursor.execute("""
+            SELECT estado
+            FROM estados
+            WHERE business_id = %s
+            AND numero = %s
+            LIMIT 1
+        """, (business_id, numero))
+    else:
+        cursor.execute("""
+            SELECT estado
+            FROM estados
+            WHERE numero = %s
+            LIMIT 1
+        """, (numero,))
 
     r = cursor.fetchone()
 
@@ -425,19 +596,26 @@ def obtener_estado(numero):
 # =========================
 # 🔥 OBTENER RESPUESTAS
 # =========================
-def obtener_respuestas(tipo):
-
+def obtener_respuestas(tipo, business_id=None):
     tipo = normalizar_numero(tipo)
 
     conn = conectar()
     cursor = conn.cursor()
 
-    cursor.execute("""
-        SELECT palabra, respuesta
-        FROM respuestas
-        WHERE TRIM(LOWER(tipo)) = TRIM(LOWER(%s))
-        ORDER BY palabra ASC
-    """, (tipo,))
+    if business_id is not None:
+        cursor.execute("""
+            SELECT palabra, respuesta
+            FROM respuestas
+            WHERE business_id = %s
+            ORDER BY palabra ASC
+        """, (business_id,))
+    else:
+        cursor.execute("""
+            SELECT palabra, respuesta
+            FROM respuestas
+            WHERE TRIM(LOWER(tipo)) = TRIM(LOWER(%s))
+            ORDER BY palabra ASC
+        """, (tipo,))
 
     datos = cursor.fetchall()
 
@@ -449,22 +627,31 @@ def obtener_respuestas(tipo):
 # =========================
 # 🔥 ELIMINAR RESPUESTA
 # =========================
-def eliminar_respuesta(tipo, palabra):
-
+def eliminar_respuesta(tipo, palabra, business_id=None):
     tipo = normalizar_numero(tipo)
     palabra = limpiar(palabra)
 
     conn = conectar()
     cursor = conn.cursor()
 
-    cursor.execute("""
-        DELETE FROM respuestas
-        WHERE TRIM(LOWER(tipo)) = TRIM(LOWER(%s))
-        AND TRIM(LOWER(palabra)) = TRIM(LOWER(%s))
-    """, (
-        tipo,
-        palabra
-    ))
+    if business_id is not None:
+        cursor.execute("""
+            DELETE FROM respuestas
+            WHERE business_id = %s
+            AND TRIM(LOWER(palabra)) = TRIM(LOWER(%s))
+        """, (
+            business_id,
+            palabra
+        ))
+    else:
+        cursor.execute("""
+            DELETE FROM respuestas
+            WHERE TRIM(LOWER(tipo)) = TRIM(LOWER(%s))
+            AND TRIM(LOWER(palabra)) = TRIM(LOWER(%s))
+        """, (
+            tipo,
+            palabra
+        ))
 
     conn.commit()
     conn.close()
@@ -474,7 +661,6 @@ def eliminar_respuesta(tipo, palabra):
 # 🔥 NUMERO DISPONIBLE
 # =========================
 def obtener_numero_disponible():
-
     conn = conectar()
     cursor = conn.cursor()
 
@@ -488,9 +674,7 @@ def obtener_numero_disponible():
     resultado = cursor.fetchone()
 
     if not resultado:
-
         conn.close()
-
         return None
 
     numero = normalizar_numero(resultado[0])
@@ -511,7 +695,6 @@ def obtener_numero_disponible():
 # 🔥 VALIDAR USUARIO
 # =========================
 def validar_usuario(username, password):
-
     conn = conectar()
     cursor = conn.cursor()
 
@@ -540,9 +723,9 @@ def crear_cuenta(
     username,
     password,
     numero_twilio,
-    numero_cliente=None
+    numero_cliente=None,
+    business_id=None
 ):
-
     numero_twilio = normalizar_numero(numero_twilio)
     numero_cliente = normalizar_numero(numero_cliente)
 
@@ -554,21 +737,24 @@ def crear_cuenta(
             username,
             password,
             tipo,
-            numero_cliente
+            numero_cliente,
+            business_id
         )
-        VALUES (%s, %s, %s, %s)
+        VALUES (%s, %s, %s, %s, %s)
 
         ON CONFLICT (username)
 
         DO UPDATE SET
             password = EXCLUDED.password,
             tipo = EXCLUDED.tipo,
-            numero_cliente = EXCLUDED.numero_cliente
+            numero_cliente = EXCLUDED.numero_cliente,
+            business_id = COALESCE(EXCLUDED.business_id, cuentas.business_id)
     """, (
         username,
         password,
         numero_twilio,
-        numero_cliente
+        numero_cliente,
+        business_id
     ))
 
     conn.commit()
@@ -579,7 +765,6 @@ def crear_cuenta(
 # 🔥 ELIMINAR CLIENTE
 # =========================
 def eliminar_cliente(username):
-
     conn = conectar()
     cursor = conn.cursor()
 
@@ -593,9 +778,7 @@ def eliminar_cliente(username):
     resultado = cursor.fetchone()
 
     if not resultado:
-
         conn.close()
-
         return False
 
     numero = normalizar_numero(resultado[0])
@@ -620,8 +803,7 @@ def eliminar_cliente(username):
 # =========================
 # 🔥 OBTENER NEGOCIO
 # =========================
-def obtener_negocio_por_cliente(numero_cliente):
-
+def obtener_negocio_por_cliente(numero_cliente, business_id=None):
     numero_cliente = normalizar_numero(numero_cliente)
 
     conn = conectar()
@@ -630,30 +812,46 @@ def obtener_negocio_por_cliente(numero_cliente):
     # =========================
     # 🔥 CLIENTE YA REGISTRADO
     # =========================
-    cursor.execute("""
-        SELECT tipo
-        FROM clientes
-        WHERE numero = %s
-        LIMIT 1
-    """, (numero_cliente,))
+    if business_id is not None:
+        cursor.execute("""
+            SELECT tipo
+            FROM clientes
+            WHERE business_id = %s
+            AND numero = %s
+            LIMIT 1
+        """, (business_id, numero_cliente))
+    else:
+        cursor.execute("""
+            SELECT tipo
+            FROM clientes
+            WHERE numero = %s
+            LIMIT 1
+        """, (numero_cliente,))
 
     r = cursor.fetchone()
 
     if r:
-
         conn.close()
-
         return r[0]
 
     # =========================
     # 🔥 OWNER DEL NEGOCIO
     # =========================
-    cursor.execute("""
-        SELECT tipo
-        FROM cuentas
-        WHERE numero_cliente = %s
-        LIMIT 1
-    """, (numero_cliente,))
+    if business_id is not None:
+        cursor.execute("""
+            SELECT tipo
+            FROM cuentas
+            WHERE business_id = %s
+            AND numero_cliente = %s
+            LIMIT 1
+        """, (business_id, numero_cliente))
+    else:
+        cursor.execute("""
+            SELECT tipo
+            FROM cuentas
+            WHERE numero_cliente = %s
+            LIMIT 1
+        """, (numero_cliente,))
 
     r = cursor.fetchone()
 
@@ -665,26 +863,29 @@ def obtener_negocio_por_cliente(numero_cliente):
 # =========================
 # 🔥 OBTENER CLIENTES
 # =========================
-def obtener_clientes(tipo):
-
+def obtener_clientes(tipo, business_id=None):
     tipo = normalizar_numero(tipo)
 
     conn = conectar()
     cursor = conn.cursor()
 
-    cursor.execute("""
-        SELECT numero
-        FROM clientes
-        WHERE TRIM(LOWER(tipo)) = TRIM(LOWER(%s))
-        ORDER BY id DESC
-    """, (tipo,))
+    if business_id is not None:
+        cursor.execute("""
+            SELECT numero
+            FROM clientes
+            WHERE business_id = %s
+            ORDER BY id DESC
+        """, (business_id,))
+    else:
+        cursor.execute("""
+            SELECT numero
+            FROM clientes
+            WHERE TRIM(LOWER(tipo)) = TRIM(LOWER(%s))
+            ORDER BY id DESC
+        """, (tipo,))
 
     datos = cursor.fetchall()
 
     conn.close()
 
     return datos
-
-
-
-    
