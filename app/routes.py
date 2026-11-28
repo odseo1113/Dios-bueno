@@ -508,9 +508,11 @@ def webhook():
         print("🔥 WEBHOOK HIT")
         print(f"📩 MSG: {incoming_msg}")
 
-        # =========================
+        # # =========================
         # 🔥 NEGOCIO
         # =========================
+        NUMERO_NEGOCIO_DEFAULT = "3229252177"
+
         negocio_info = obtener_negocio_por_numero_destino(numero_twilio) if numero_twilio else None
         business_id = negocio_info.get("business_id") if negocio_info else None
 
@@ -519,12 +521,14 @@ def webhook():
         else:
             negocio = obtener_negocio_por_cliente(user_number, business_id=business_id)
             if not negocio:
-                negocio = numero_twilio
+                negocio = NUMERO_NEGOCIO_DEFAULT
             if business_id is None and negocio:
                 business_id = _resolver_business_id_desde_tipo(negocio)
 
         print(f"🏢 NEGOCIO: {negocio} | business_id: {business_id}")
 
+
+        
         # =========================
         # 🔥 GUARDAR
         # =========================
