@@ -564,9 +564,16 @@ def webhook():
         print(f"🏢 NEGOCIO: {negocio} | business_id: {business_id}")
 
         # =========================
+        # =========================
         # 🔥 GUARDAR
         # =========================
-        registrar_cliente(user_number, negocio, business_id=business_id)
+        try:
+            registrar_cliente(user_number, negocio, business_id=business_id)
+        except Exception as err_cliente:
+            if "clientes_numero_key" in str(err_cliente) or "duplicate key" in str(err_cliente).lower():
+                print(f"ℹ️ Cliente {user_number} ya registrado, continuando...")
+            else:
+                raise
 
         guardar_usuario(
             user_number,
@@ -574,9 +581,6 @@ def webhook():
             negocio,
             business_id=business_id
         )
-
-        resp = MessagingResponse()
-        msg = resp.message()
 
         # =========================
         # 🔥 ESTADO DB
