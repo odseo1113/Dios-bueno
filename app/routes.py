@@ -1,995 +1,463 @@
-from flask import Blueprint, request, session, redirect
+import os
+from flask import Blueprint, request, session, redirect, url_for, render_template_string
 from twilio.twiml.messaging_response import MessagingResponse
 from database import (
-    guardar_usuario,
-    registrar_cliente,
-    obtener_respuesta,
-    guardar_respuesta,
     normalizar_numero,
-    obtener_respuestas,
-    eliminar_respuesta,
-    validar_usuario,
+    obtener_numero_disponible,
     crear_cuenta,
-    conectar,
-    eliminar_cliente,
-    guardar_estado,
-    obtener_estado,
-    obtener_negocio_por_numero_destino,
-    guardar_cita,
+    validar_login,
+    guardar_respuesta,
+    obtener_respuesta,
+    listar_respuestas,
+    eliminar_respuesta,
+    registrar_cliente,
     obtener_negocio_por_cliente,
+    listar_clientes,
+    guardar_mensaje,
+    establecer_estado,
+    obtener_estado,
+    limpiar_estado,
+    guardar_cita,
+    listar_citas,
+    conectar
 )
-
-import os
-
-SETUP_SECRET = os.getenv("SETUP_SECRET", "dev_secret_123")
-NUMERO_NEGOCIO_DEFAULT = normalizar_numero("3229252177") or "3229252177"
-
-print("🚀 VERSION FINAL PRODUCCION")
-print("🔥 BOT VENTAS + CITAS ACTIVADO")
 
 main = Blueprint("main", __name__)
 
-
-def _resolver_business_id_desde_tipo(tipo_valor):
-    if not tipo_valor:
-        return None
-    negocio_info = obtener_negocio_por_numero_destino(tipo_valor)
-    if negocio_info and negocio_info.get("business_id") is not None:
-        return negocio_info["business_id"]
-    return None
+NUMERO_NEGOCIO_DEFAULT = os.getenv("NUMERO_NEGOCIO_DEFAULT", "573229252177")
+SETUP_SECRET = os.getenv("SETUP_SECRET", "dev_secret_123")
 
 
-def _buscar_respuesta_con_respaldo(negocio, clave, business_id=None):
-    candidatos_negocio = []
-    for cand in [negocio, normalizar_numero(negocio) if negocio else None, NUMERO_NEGOCIO_DEFAULT]:
-        if cand and cand not in candidatos_negocio:
-            candidatos_negocio.append(cand)
+def _resolver_business_id(numero_destino, numero_cliente):
+    numero_destino = normalizar_numero(numero_destino)
+    numero_cliente = normalizar_numero(numero_cliente)
 
-    for cand in candidatos_negocio:
-        resp_texto = obtener_respuesta(cand, clave, business_id=business_id)
-        if resp_texto:
-            return resp_texto
+    # 1. Si el cliente ya interactuó con un negocio específico (útil cuando se comparte Sandbox)
+    previo = obtener_negocio_por_cliente(numero_cliente)
+    if previo and previo[0]:
+        return previo[0], previo[1] or numero_destino
 
-    if business_id is not None:
-        for cand in candidatos_negocio:
-            resp_texto = obtener_respuesta(cand, clave, business_id=None)
-            if resp_texto:
-                return resp_texto
+    # 2. Buscar por número de negocio en la tabla businesses
+    conn = conectar()
+    cursor = conn.cursor()
+    try:
+        if numero_destino and "14155238886" not in numero_destino:
+            cursor.execute("""
+                SELECT id, whatsapp_number FROM businesses
+                WHERE whatsapp_number = %s OR whatsapp_number LIKE %s
+                ORDER BY id DESC LIMIT 1
+            """, (numero_destino, f"%{numero_destino[-10:]}"))
+            row = cursor.fetchone()
+            if row:
+                return row[0], row[1]
 
-    return None
+        # 3. Respaldo al último negocio creado o al negocio 1
+        cursor.execute("SELECT id, whatsapp_number FROM businesses ORDER BY id DESC LIMIT 1")
+        ultimo = cursor.fetchone()
+        if ultimo:
+            return ultimo[0], ultimo[1] or NUMERO_NEGOCIO_DEFAULT
+    finally:
+        conn.close()
+
+    return 1, NUMERO_NEGOCIO_DEFAULT
 
 
-# =========================
-# 🔹 BASICO
-# =========================
+def _cargar_plantillas_iniciales(username, numero_negocio, business_id):
+    nombre_lower = username.lower()
+    es_canina = any(p in nombre_lower for p in ["canina", "perro", "mascota", "dog", "pet"])
+
+    if es_canina:
+        guardar_respuesta(
+            numero_negocio,
+            "hola",
+            "👋 Hola, somos Peluquería Canina HappyDog 🐶✂️✨\n\n"
+            "Dejamos a tu peludito limpio y hermoso 🧼🔥\n"
+            "Tenemos disponibilidad HOY\n\n"
+            "1️⃣ Servicios\n"
+            "2️⃣ Precios\n"
+            "3️⃣ Agendar cita\n"
+            "4️⃣ Ubicación\n\n"
+            "Responde con el número 👆",
+            business_id=business_id
+        )
+        guardar_respuesta(
+            numero_negocio,
+            "1",
+            "🐶 Nuestros servicios:\n\n"
+            "🛁 Baño completo\n"
+            "✂️ Corte de pelo\n"
+            "💅 Corte de uñas\n"
+            "🫧 Limpieza de oídos\n\n"
+            "👉 Escribe 3 para agendar",
+            business_id=business_id
+        )
+        guardar_respuesta(
+            numero_negocio,
+            "2",
+            "💰 Precios:\n\n"
+            "🐕 Pequeño: desde $25.000\n"
+            "🐕 Mediano: desde $30.000\n"
+            "🐕 Grande: desde $40.000\n\n"
+            "👉 Escribe 3 para agendar",
+            business_id=business_id
+        )
+        guardar_respuesta(
+            numero_negocio,
+            "4",
+            "📍 Estamos ubicados en el centro, a dos cuadras del parque principal.\n\n"
+            "👉 Escribe 3 para agendar",
+            business_id=business_id
+        )
+    else:
+        guardar_respuesta(
+            numero_negocio,
+            "hola",
+            f"👋 ¡Hola! Bienvenido a *{username}* 💇‍♀️✂️✨\n\n"
+            "Renueva tu estilo hoy con nuestros profesionales.\n\n"
+            "1️⃣ Servicios\n"
+            "2️⃣ Precios\n"
+            "3️⃣ Agendar cita\n"
+            "4️⃣ Ubicación y horarios\n\n"
+            "Responde con el número 👆",
+            business_id=business_id
+        )
+        guardar_respuesta(
+            numero_negocio,
+            "1",
+            "✂️ Nuestros servicios:\n\n"
+            "💇‍♂️ Corte de cabello y barba\n"
+            "💇‍♀️ Corte, cepillado y planchado\n"
+            "🎨 Colorimetría y tratamientos capilares\n"
+            "💅 Manicure y pedicure\n\n"
+            "👉 Escribe 3 para agendar tu turno",
+            business_id=business_id
+        )
+        guardar_respuesta(
+            numero_negocio,
+            "2",
+            "💰 Lista de precios:\n\n"
+            "✂️ Corte general: desde $20.000\n"
+            "🧔 Corte + Barba: desde $30.000\n"
+            "💆‍♀️ Cepillado / Planchado: desde $25.000\n\n"
+            "👉 Escribe 3 para agendar tu turno",
+            business_id=business_id
+        )
+        guardar_respuesta(
+            numero_negocio,
+            "4",
+            "📍 Ubicación: Calle Principal #10-20\n"
+            "🕒 Horario: Lunes a Sábado de 9:00 AM a 7:00 PM\n\n"
+            "👉 Escribe 3 para agendar",
+            business_id=business_id
+        )
+
 
 @main.route("/")
 def home():
     return "BOT OK 🚀"
 
 
-@main.route("/ping")
-def ping():
-    return "pong"
+@main.route("/webhook", methods=["POST"])
+def webhook():
+    resp = MessagingResponse()
+    try:
+        incoming_msg = (request.values.get("Body") or "").strip()
+        from_raw = request.values.get("From", "")
+        to_raw = request.values.get("To", "")
 
+        user_number = normalizar_numero(from_raw)
+        to_number = normalizar_numero(to_raw)
 
-# =========================
-# 🔥 REGISTRO
-# =========================
-@main.route("/registro")
-def registro_form():
+        business_id, negocio = _resolver_business_id(to_number, user_number)
 
-    return """
-    <h2>📝 Registro</h2>
+        registrar_cliente(user_number, negocio, business_id=business_id)
+        guardar_mensaje(user_number, negocio, incoming_msg, es_bot=False, business_id=business_id)
 
-    <form action="/registro" method="post">
+        texto_lower = incoming_msg.lower()
 
-        Usuario:<br>
-        <input name="username"><br><br>
+        # Permitir cambiar de negocio en modo demo escribiendo "cambiar canina" o "cambiar salon"
+        if texto_lower.startswith("cambiar "):
+            filtro = texto_lower.replace("cambiar ", "").strip()
+            conn = conectar()
+            cursor = conn.cursor()
+            try:
+                cursor.execute("""
+                    SELECT id, nombre, whatsapp_number FROM businesses
+                    WHERE LOWER(nombre) LIKE %s
+                    ORDER BY id DESC LIMIT 1
+                """, (f"%{filtro}%",))
+                encontrado = cursor.fetchone()
+                if encontrado:
+                    nuevo_id, nuevo_nombre, nuevo_num = encontrado
+                    registrar_cliente(user_number, nuevo_num or negocio, business_id=nuevo_id)
+                    limpiar_estado(user_number, business_id=nuevo_id)
+                    reply_text = f"🔄 Cambiado al negocio: *{nuevo_nombre}*.\nEscribe *hola* para ver su menú."
+                    guardar_mensaje(user_number, nuevo_num or negocio, reply_text, es_bot=True, business_id=nuevo_id)
+                    resp.message(reply_text)
+                    return str(resp)
+            finally:
+                conn.close()
 
-        Contraseña:<br>
-        <input name="password" type="password"><br><br>
+        estado_actual = obtener_estado(user_number, business_id=business_id)
 
-        Número WhatsApp:<br>
-        <input name="numero"><br><br>
+        if texto_lower in ["cancelar", "salir", "menu", "menú"]:
+            limpiar_estado(user_number, business_id=business_id)
+            estado_actual = None
 
-        <button type="submit">
-            Registrarse
-        </button>
+        # Flujo de agendamiento de citas
+        if estado_actual == "esperando_fecha":
+            guardar_cita(user_number, negocio, incoming_msg, business_id=business_id)
+            limpiar_estado(user_number, business_id=business_id)
+            reply_text = (
+                f"✅ ¡Cita agendada para *{incoming_msg}*!\n\n"
+                "Te esperamos. Si necesitas algo más, escribe *hola*."
+            )
+            guardar_mensaje(user_number, negocio, reply_text, es_bot=True, business_id=business_id)
+            resp.message(reply_text)
+            return str(resp)
 
-    </form>
-    """
+        if texto_lower == "3":
+            establecer_estado(user_number, negocio, "esperando_fecha", business_id=business_id)
+            reply_text = (
+                "📅 ¡Perfecto! Vamos a agendar tu cita.\n\n"
+                "Por favor escribe el *día y la hora* en que deseas venir (ejemplo: _Mañana a las 3:00 PM_):"
+            )
+            guardar_mensaje(user_number, negocio, reply_text, es_bot=True, business_id=business_id)
+            resp.message(reply_text)
+            return str(resp)
 
+        # Buscar plantilla en base de datos
+        respuesta_db = obtener_respuesta(negocio, texto_lower, business_id=business_id)
 
-@main.route("/registro", methods=["POST"])
-def registro():
-
-    from database import obtener_numero_disponible
-
-    username = request.form.get("username")
-    password = request.form.get("password")
-    numero_cliente = request.form.get("numero")
-
-    if not username or not password or not numero_cliente:
-        return "❌ Faltan datos"
-
-    numero_cliente = normalizar_numero(numero_cliente)
-
-    numero_twilio = obtener_numero_disponible()
-
-    if not numero_twilio:
-        return "❌ No hay números disponibles"
-
-    business_id = _resolver_business_id_desde_tipo(numero_twilio)
-
-    crear_cuenta(
-        username,
-        password,
-        numero_twilio,
-        numero_cliente,
-        business_id=business_id
-    )
-
-    # =========================
-    # 🔥 RESPUESTAS DEFAULT
-    # =========================
-
-    guardar_respuesta(
-        numero_twilio,
-        "hola",
-        f"👋 Hola, somos {username} 🤖\n\n"
-        "🔥 Tenemos disponibilidad HOY\n\n"
-        "1️⃣ Servicios\n"
-        "2️⃣ Precios\n"
-        "3️⃣ Agendar cita\n"
-        "4️⃣ Ubicación\n\n"
-        "Responde con el número 👇",
-        business_id=business_id
-    )
-
-    guardar_respuesta(
-        numero_twilio,
-        "1",
-        "📋 Nuestros servicios disponibles",
-        business_id=business_id
-    )
-
-    guardar_respuesta(
-        numero_twilio,
-        "2",
-        "💰 Consulta nuestros precios",
-        business_id=business_id
-    )
-
-    guardar_respuesta(
-        numero_twilio,
-        "4",
-        "📍 Estamos disponibles hoy",
-        business_id=business_id
-    )
-
-    return f"""
-    <h2>✅ BOT ACTIVADO</h2>
-
-    <b>Tu número asignado:</b><br><br>
-
-    +{numero_twilio}<br><br>
-
-    <a href="/login">
-        Ir al panel
-    </a>
-    """
-
-
-# =========================
-# 🔐 LOGIN
-# =========================
-@main.route("/login", methods=["GET"])
-def login_form():
-
-    return """
-    <h2>🔐 Login</h2>
-
-    <form action="/login" method="POST">
-
-        Usuario:<br>
-        <input name="username"><br><br>
-
-        Password:<br>
-        <input name="password" type="password"><br><br>
-
-        <button type="submit">
-            Entrar
-        </button>
-
-    </form>
-    """
-
-
-@main.route("/login", methods=["POST"])
-def login():
-
-    username = request.form.get("username")
-    password = request.form.get("password")
-
-    tipo = validar_usuario(username, password)
-
-    if tipo:
-        session["tipo"] = tipo
-        business_id = _resolver_business_id_desde_tipo(tipo)
-        if business_id is not None:
-            session["business_id"] = business_id
+        if respuesta_db:
+            reply_text = respuesta_db
         else:
-            session.pop("business_id", None)
-        return redirect("/panel")
+            # Si no coincide con nada, intentar devolver el menú 'hola' o el saludo por defecto
+            saludo_db = obtener_respuesta(negocio, "hola", business_id=business_id)
+            reply_text = saludo_db if saludo_db else "👋 Hola, el bot está activo. Escribe *hola* para ver las opciones."
 
-    return "❌ Credenciales incorrectas"
+        guardar_mensaje(user_number, negocio, reply_text, es_bot=True, business_id=business_id)
+        resp.message(reply_text)
+        return str(resp)
+
+    except Exception as e:
+        print(f"❌ Error en webhook: {e}")
+        resp.message("⚠️ Ocurrió un inconveniente temporal. Por favor escribe *hola* nuevamente.")
+        return str(resp)
+
+
+# ================= PANEL WEB =================
+
+BASE_STYLE = """
+<style>
+    body { font-family: Arial, sans-serif; background: #f4f6f9; margin: 0; padding: 20px; color: #333; }
+    .container { max-width: 700px; margin: auto; background: white; padding: 25px; border-radius: 10px; box-shadow: 0 2px 10px rgba(0,0,0,0.08); }
+    h2 { margin-top: 0; color: #1f2937; }
+    input, textarea { width: 100%; padding: 10px; margin: 8px 0 15px; border: 1px solid #ccc; border-radius: 6px; box-sizing: border-box; }
+    button, .btn { background: #2563eb; color: white; padding: 10px 16px; border: none; border-radius: 6px; cursor: pointer; text-decoration: none; display: inline-block; font-size: 14px; }
+    .btn-secondary { background: #4b5563; }
+    .btn-danger { background: #dc2626; padding: 6px 10px; font-size: 12px; }
+    .card { border: 1px solid #e5e7eb; padding: 12px; border-radius: 6px; margin-bottom: 10px; background: #fafafa; }
+    .nav { margin-bottom: 20px; display: flex; gap: 10px; flex-wrap: wrap; }
+</style>
+"""
+
+
+@main.route("/registro", methods=["GET", "POST"])
+def registro():
+    if request.method == "POST":
+        username = request.form.get("username", "").strip()
+        password = request.form.get("password", "").strip()
+        numero_cliente = request.form.get("numero_cliente", "").strip() or NUMERO_NEGOCIO_DEFAULT
+
+        if not username or not password:
+            return render_template_string(BASE_STYLE + "<div class='container'>❌ Completa usuario y contraseña. <a href='/registro'>Volver</a></div>")
+
+        numero_asignado = obtener_numero_disponible() or NUMERO_NEGOCIO_DEFAULT
+        business_id = crear_cuenta(username, password, numero_asignado, numero_cliente=numero_cliente)
+        _cargar_plantillas_iniciales(username, numero_asignado, business_id)
+
+        return render_template_string(BASE_STYLE + f"""
+            <div class="container">
+                <h2>✅ BOT ACTIVADO</h2>
+                <p>Negocio <b>{username}</b> creado correctamente (ID: {business_id}).</p>
+                <p>Se cargaron las plantillas iniciales (<code>hola</code>, <code>1</code>, <code>2</code>, <code>4</code>).</p>
+                <a class="btn" href="/login">Ir al login</a>
+            </div>
+        """)
+
+    return render_template_string(BASE_STYLE + """
+        <div class="container">
+            <h2>🚀 Registrar Negocio SaaS</h2>
+            <p><small>Tip: Usa un nombre con "canina" o "dog" para cargar plantillas de mascotas, o cualquier otro nombre para peluquería humana.</small></p>
+            <form method="POST">
+                <label>Nombre del Negocio (Usuario):</label>
+                <input type="text" name="username" placeholder="Ej: Peluqueria Canina o Salon Estilo" required>
+                <label>Contraseña:</label>
+                <input type="password" name="password" required>
+                <label>Número WhatsApp:</label>
+                <input type="text" name="numero_cliente" value="573229252177" required>
+                <button type="submit">Registrarse</button>
+            </form>
+            <p><a href="/login">¿Ya tienes cuenta? Inicia sesión</a></p>
+        </div>
+    """)
+
+
+@main.route("/login", methods=["GET", "POST"])
+def login():
+    if request.method == "POST":
+        username = request.form.get("username", "").strip()
+        password = request.form.get("password", "").strip()
+
+        cuenta = validar_login(username, password)
+        if cuenta:
+            session["user_id"] = cuenta[0]
+            session["username"] = cuenta[1]
+            session["tipo"] = cuenta[2]
+            session["business_id"] = cuenta[3]
+            return redirect(url_for("main.panel"))
+
+        return render_template_string(BASE_STYLE + "<div class='container'>❌ Usuario o clave incorrectos. <a href='/login'>Intentar de nuevo</a></div>")
+
+    return render_template_string(BASE_STYLE + """
+        <div class="container">
+            <h2>🔐 Login</h2>
+            <form method="POST">
+                <label>Usuario / Negocio:</label>
+                <input type="text" name="username" required>
+                <label>Password:</label>
+                <input type="password" name="password" required>
+                <button type="submit">Entrar</button>
+            </form>
+            <p><a href="/registro">Crear nuevo negocio</a></p>
+        </div>
+    """)
+
+
+@main.route("/panel")
+def panel():
+    if "business_id" not in session:
+        return redirect(url_for("main.login"))
+
+    return render_template_string(BASE_STYLE + f"""
+        <div class="container">
+            <h2>🤖 Panel SaaS WhatsApp</h2>
+            <p>Negocio activo: <b>{session.get('username')}</b> (ID: {session.get('business_id')})</p>
+            <div class="nav">
+                <a class="btn" href="/respuestas">Ver respuestas</a>
+                <a class="btn" href="/agregar_form">Agregar respuesta</a>
+                <a class="btn" href="/citas">Ver citas</a>
+                <a class="btn" href="/clientes">Ver clientes</a>
+                <a class="btn btn-secondary" href="/logout">Cerrar sesión</a>
+            </div>
+        </div>
+    """)
+
+
+@main.route("/respuestas")
+def ver_respuestas():
+    if "business_id" not in session:
+        return redirect(url_for("main.login"))
+
+    biz_id = session["business_id"]
+    lista = listar_respuestas(biz_id)
+    items_html = ""
+    for r_id, palabra, texto in lista:
+        items_html += f"""
+        <div class="card">
+            <b>Palabra clave:</b> <code>{palabra}</code>
+            <a class="btn btn-danger" style="float:right;" href="/eliminar_respuesta/{r_id}">Eliminar</a>
+            <pre style="white-space: pre-wrap; font-family: inherit; margin-top: 8px;">{texto}</pre>
+        </div>
+        """
+
+    return render_template_string(BASE_STYLE + f"""
+        <div class="container">
+            <h2>📋 Respuestas de {session.get('username')}</h2>
+            <div class="nav">
+                <a class="btn" href="/agregar_form">+ Nueva respuesta</a>
+                <a class="btn btn-secondary" href="/panel">Volver al panel</a>
+            </div>
+            {items_html or '<p>No hay respuestas guardadas aún.</p>'}
+        </div>
+    """)
+
+
+@main.route("/agregar_form", methods=["GET", "POST"])
+def agregar_form():
+    if "business_id" not in session:
+        return redirect(url_for("main.login"))
+
+    if request.method == "POST":
+        palabra = request.form.get("palabra", "").strip().lower()
+        respuesta = request.form.get("respuesta", "").strip()
+        if palabra and respuesta:
+            guardar_respuesta(session.get("tipo", NUMERO_NEGOCIO_DEFAULT), palabra, respuesta, business_id=session["business_id"])
+            return redirect(url_for("main.ver_respuestas"))
+
+    return render_template_string(BASE_STYLE + """
+        <div class="container">
+            <h2>➕ Agregar / Editar Respuesta</h2>
+            <form method="POST">
+                <label>Palabra clave (ej: hola, 1, 2, 4):</label>
+                <input type="text" name="palabra" required>
+                <label>Respuesta del bot:</label>
+                <textarea name="respuesta" rows="6" required></textarea>
+                <button type="submit">Guardar</button>
+                <a class="btn btn-secondary" href="/panel">Cancelar</a>
+            </form>
+        </div>
+    """)
+
+
+@main.route("/eliminar_respuesta/<int:respuesta_id>")
+def borrar_respuesta(respuesta_id):
+    if "business_id" not in session:
+        return redirect(url_for("main.login"))
+    eliminar_respuesta(respuesta_id, session["business_id"])
+    return redirect(url_for("main.ver_respuestas"))
+
+
+@main.route("/citas")
+def ver_citas():
+    if "business_id" not in session:
+        return redirect(url_for("main.login"))
+
+    citas = listar_citas(session["business_id"])
+    rows = "".join(
+        f"<div class='card'><b>Cliente:</b> {c[1]} | <b>Fecha solicitada:</b> {c[2]} | <b>Estado:</b> {c[3]}</div>"
+        for c in citas
+    )
+    return render_template_string(BASE_STYLE + f"""
+        <div class="container">
+            <h2>📅 Citas Agendadas</h2>
+            <div class="nav"><a class="btn btn-secondary" href="/panel">Volver al panel</a></div>
+            {rows or '<p>No hay citas registradas aún.</p>'}
+        </div>
+    """)
+
+
+@main.route("/clientes")
+def ver_clientes():
+    if "business_id" not in session:
+        return redirect(url_for("main.login"))
+
+    clientes = listar_clientes(session["business_id"])
+    rows = "".join(
+        f"<div class='card'><b>Número:</b> {cl[1]} | <b>Última interacción:</b> {cl[3]}</div>"
+        for cl in clientes
+    )
+    return render_template_string(BASE_STYLE + f"""
+        <div class="container">
+            <h2>👥 Clientes</h2>
+            <div class="nav"><a class="btn btn-secondary" href="/panel">Volver al panel</a></div>
+            {rows or '<p>No hay clientes registrados aún.</p>'}
+        </div>
+    """)
 
 
 @main.route("/logout")
 def logout():
-
     session.clear()
-
-    return redirect("/login")
-
-
-# =========================
-# 🔥 PANEL PROFESIONAL
-# =========================
-@main.route("/panel")
-def panel():
-
-    if "tipo" not in session:
-        return redirect("/login")
-
-    tipo = session["tipo"]
-    business_id = session.get("business_id")
-    if business_id is None:
-        business_id = _resolver_business_id_desde_tipo(tipo)
-
-    conn = conectar()
-    cursor = conn.cursor()
-
-    # =========================
-    # 🔥 MENSAJES
-    # =========================
-    try:
-        if business_id is not None:
-            cursor.execute("""
-                SELECT COUNT(*)
-                FROM usuarios
-                WHERE business_id = %s OR tipo = %s
-            """, (business_id, tipo))
-        else:
-            cursor.execute("""
-                SELECT COUNT(*)
-                FROM usuarios
-                WHERE tipo = %s
-            """, (tipo,))
-
-        total_mensajes = cursor.fetchone()[0]
-
-    except Exception:
-        total_mensajes = 0
-
-    # =========================
-    # 🔥 CLIENTES
-    # =========================
-    try:
-        if business_id is not None:
-            cursor.execute("""
-                SELECT COUNT(*)
-                FROM clientes
-                WHERE business_id = %s OR tipo = %s
-            """, (business_id, tipo))
-        else:
-            cursor.execute("""
-                SELECT COUNT(*)
-                FROM clientes
-                WHERE tipo = %s
-            """, (tipo,))
-
-        total_clientes = cursor.fetchone()[0]
-
-    except Exception:
-        total_clientes = 0
-
-    # =========================
-    # 🔥 CITAS
-    # =========================
-    try:
-        if business_id is not None:
-            cursor.execute("""
-                SELECT COUNT(*)
-                FROM citas
-                WHERE business_id = %s OR negocio = %s
-            """, (business_id, tipo))
-        else:
-            cursor.execute("""
-                SELECT COUNT(*)
-                FROM citas
-                WHERE negocio = %s
-            """, (tipo,))
-
-        total_citas = cursor.fetchone()[0]
-
-    except Exception:
-        total_citas = 0
-
-    conn.close()
-
-    return f"""
-    <html>
-
-    <head>
-
-        <title>Panel SaaS</title>
-
-        <style>
-
-            body {{
-                background: #f5f7fb;
-                font-family: Arial;
-                padding: 30px;
-            }}
-
-            .card-container {{
-                display: flex;
-                gap: 20px;
-                flex-wrap: wrap;
-                margin-bottom: 30px;
-            }}
-
-            .card {{
-                background: white;
-                padding: 25px;
-                border-radius: 15px;
-                box-shadow: 0 2px 10px rgba(0,0,0,0.08);
-                min-width: 220px;
-            }}
-
-            .number {{
-                font-size: 35px;
-                font-weight: bold;
-                margin-top: 10px;
-            }}
-
-            .menu {{
-                background: white;
-                padding: 25px;
-                border-radius: 15px;
-                box-shadow: 0 2px 10px rgba(0,0,0,0.08);
-            }}
-
-            .menu a {{
-                display: block;
-                padding: 15px;
-                margin-bottom: 10px;
-                background: #0d6efd;
-                color: white;
-                text-decoration: none;
-                border-radius: 10px;
-                font-weight: bold;
-            }}
-
-            .logout {{
-                background: #dc3545 !important;
-            }}
-
-        </style>
-
-    </head>
-
-    <body>
-
-        <h1>🤖 Panel SaaS WhatsApp</h1>
-
-        <p>
-            <b>Negocio:</b> {tipo}
-        </p>
-
-        <div class="card-container">
-
-            <div class="card">
-                <h3>💬 Mensajes</h3>
-                <div class="number">
-                    {total_mensajes}
-                </div>
-            </div>
-
-            <div class="card">
-                <h3>👥 Clientes</h3>
-                <div class="number">
-                    {total_clientes}
-                </div>
-            </div>
-
-            <div class="card">
-                <h3>📅 Citas</h3>
-                <div class="number">
-                    {total_citas}
-                </div>
-            </div>
-
-        </div>
-
-        <div class="menu">
-
-            <a href="/clientes">
-                👥 Ver clientes
-            </a>
-
-            <a href="/respuestas">
-                📋 Ver respuestas
-            </a>
-
-            <a href="/agregar_form">
-                ➕ Agregar respuesta
-            </a>
-
-            <a href="/citas">
-                📅 Ver citas
-            </a>
-
-            <a href="/logout" class="logout">
-                🚪 Cerrar sesión
-            </a>
-
-        </div>
-
-    </body>
-
-    </html>
-    """
-
-
-# =========================
-# 🔥 CLIENTES
-# =========================
-@main.route("/clientes")
-def ver_clientes():
-
-    if "tipo" not in session:
-        return redirect("/login")
-
-    tipo = session["tipo"]
-    business_id = session.get("business_id")
-    if business_id is None:
-        business_id = _resolver_business_id_desde_tipo(tipo)
-
-    conn = conectar()
-    cursor = conn.cursor()
-
-    try:
-        if business_id is not None:
-            cursor.execute("""
-                SELECT numero
-                FROM clientes
-                WHERE business_id = %s OR tipo = %s
-                ORDER BY id DESC
-            """, (business_id, tipo))
-        else:
-            cursor.execute("""
-                SELECT numero
-                FROM clientes
-                WHERE tipo = %s
-                ORDER BY id DESC
-            """, (tipo,))
-
-        datos = cursor.fetchall()
-
-    except Exception as e:
-
-        print("❌ ERROR CLIENTES:", str(e))
-        datos = []
-
-    conn.close()
-
-    html = f"""
-    <h2>👥 Clientes ({tipo})</h2>
-    <hr>
-    """
-
-    if not datos:
-        html += "No hay clientes aún"
-
-    for row in datos:
-
-        cliente = row[0]
-
-        html += f"""
-        <div style="
-            background:white;
-            padding:15px;
-            margin-bottom:10px;
-            border-radius:10px;
-            box-shadow:0 2px 5px rgba(0,0,0,0.1);
-        ">
-            📱 {cliente}
-        </div>
-        """
-
-    return html
-
-
-# =========================
-# 🔥 WEBHOOK
-# =========================
-@main.route("/webhook", methods=["POST"])
-def webhook():
-
-    try:
-
-        raw_from = request.form.get("From", "")
-        raw_to = request.form.get("To", "")
-        raw_body = request.form.get("Body", "")
-
-        user_number = normalizar_numero(raw_from)
-        numero_twilio = normalizar_numero(raw_to)
-
-        incoming_msg = (raw_body or "").strip()
-
-        if not incoming_msg:
-            incoming_msg = "hola"
-
-        incoming_msg = incoming_msg.lower()
-
-        print("🔥 WEBHOOK HIT")
-        print(f"📩 MSG: {incoming_msg}")
-
-        # =========================
-        # 🔥 NEGOCIO
-        # =========================
-        negocio_info = obtener_negocio_por_numero_destino(numero_twilio) if numero_twilio else None
-        business_id = negocio_info.get("business_id") if negocio_info else None
-
-        if negocio_info and negocio_info.get("whatsapp_number"):
-            negocio = normalizar_numero(negocio_info["whatsapp_number"]) or negocio_info["whatsapp_number"]
-        else:
-            negocio_cliente = obtener_negocio_por_cliente(user_number, business_id=business_id)
-            negocio_cliente_norm = normalizar_numero(negocio_cliente) if negocio_cliente else None
-
-            if negocio_cliente_norm and negocio_cliente_norm != numero_twilio:
-                negocio = negocio_cliente_norm
-            else:
-                negocio = NUMERO_NEGOCIO_DEFAULT
-
-            info_default = obtener_negocio_por_numero_destino(negocio)
-            if info_default and info_default.get("business_id") is not None:
-                business_id = info_default["business_id"]
-            elif business_id is None and negocio:
-                business_id = _resolver_business_id_desde_tipo(negocio)
-
-        print(f"🏢 NEGOCIO: {negocio} | business_id: {business_id}")
-
-        # =========================
-        # 🔥 GUARDAR
-        # =========================
-        try:
-            registrar_cliente(user_number, negocio, business_id=business_id)
-        except Exception as err_cliente:
-            if "clientes_numero_key" in str(err_cliente) or "duplicate key" in str(err_cliente).lower():
-                print(f"ℹ️ Cliente {user_number} ya registrado, continuando...")
-            else:
-                raise
-
-        guardar_usuario(
-            user_number,
-            incoming_msg,
-            negocio,
-            business_id=business_id
-        )
-
-        resp = MessagingResponse()
-        msg = resp.message()
-
-        # =========================
-        # 🔥 ESTADO DB
-        # =========================
-        estado = obtener_estado(user_number, business_id=business_id)
-
-        # =========================
-        # 🔥 CONFIRMAR CITA
-        # =========================
-        if estado == "esperando_fecha":
-
-            guardar_estado(user_number, "", business_id=business_id)
-
-            guardar_cita(
-                user_number,
-                negocio,
-                incoming_msg,
-                business_id=business_id
-            )
-
-            msg.body(
-                f"✅ Cita confirmada 🎉\n\n"
-                f"📅 {incoming_msg}\n\n"
-                "⏰ Te esperamos"
-            )
-
-            return str(resp)
-
-        # =========================
-        # 🔥 ACTIVAR CITA
-        # =========================
-        if incoming_msg == "3" or "cita" in incoming_msg:
-
-            guardar_estado(
-                user_number,
-                "esperando_fecha",
-                business_id=business_id
-            )
-
-            msg.body(
-                "📅 Perfecto 👌\n\n"
-                "Escribe fecha y hora:\n"
-                "Ej: 10 mayo 3pm"
-            )
-
-            return str(resp)
-
-        # =========================
-        # 🔥 RESPUESTA
-        # =========================
-        respuesta = _buscar_respuesta_con_respaldo(
-            negocio,
-            incoming_msg,
-            business_id=business_id
-        )
-
-        if not respuesta:
-
-            respuesta = _buscar_respuesta_con_respaldo(
-                negocio,
-                "hola",
-                business_id=business_id
-            )
-
-        if not respuesta:
-            respuesta = "👋 Hola, el bot está activo"
-
-        print(f"📋 RESPUESTA_ENCONTRADA: {bool(respuesta and respuesta != '👋 Hola, el bot está activo')}")
-
-        msg.body(respuesta)
-
-        print("✅ RESPUESTA ENVIADA")
-
-        return str(resp)
-
-    except Exception as e:
-
-        print("❌ ERROR WEBHOOK:", str(e))
-
-        resp = MessagingResponse()
-
-        resp.message("❌ Error interno")
-
-        return str(resp)
-
-
-# =========================
-# 🔥 CITAS
-# =========================
-@main.route("/citas")
-def ver_citas():
-
-    if "tipo" not in session:
-        return redirect("/login")
-
-    tipo = session["tipo"]
-    business_id = session.get("business_id")
-    if business_id is None:
-        business_id = _resolver_business_id_desde_tipo(tipo)
-
-    conn = conectar()
-    cursor = conn.cursor()
-
-    try:
-        if business_id is not None:
-            cursor.execute("""
-                SELECT cliente, fecha, estado, creado
-                FROM citas
-                WHERE business_id = %s OR negocio = %s
-                ORDER BY creado DESC
-            """, (business_id, tipo))
-        else:
-            cursor.execute("""
-                SELECT cliente, fecha, estado, creado
-                FROM citas
-                WHERE negocio = %s
-                ORDER BY creado DESC
-            """, (tipo,))
-
-        datos = cursor.fetchall()
-
-    except Exception as e:
-
-        print("❌ ERROR CITAS:", str(e))
-        datos = []
-
-    conn.close()
-
-    html = f"<h2>📅 Citas ({tipo})</h2><hr>"
-
-    if not datos:
-        html += "No hay citas aún"
-
-    for cliente, fecha, estado, creado in datos:
-
-        html += f"""
-        <div style="
-            background:white;
-            padding:15px;
-            margin-bottom:10px;
-            border-radius:10px;
-            box-shadow:0 2px 5px rgba(0,0,0,0.1);
-        ">
-            👤 {cliente}<br><br>
-            📅 {fecha}<br><br>
-            📌 {estado}<br><br>
-            🕒 {creado}
-        </div>
-        """
-
-    return html
-
-
-# =========================
-# 🔥 RESPUESTAS
-# =========================
-@main.route("/respuestas")
-def ver_respuestas():
-
-    if "tipo" not in session:
-        return redirect("/login")
-
-    numero = str(session["tipo"]).strip()
-    business_id = session.get("business_id")
-    if business_id is None:
-        business_id = _resolver_business_id_desde_tipo(numero)
-
-    print(f"🔥 SESSION TIPO: {numero}")
-
-    datos = obtener_respuestas(numero, business_id=business_id)
-
-    print(f"🔥 RESPUESTAS ENCONTRADAS: {datos}")
-
-    html = f"""
-    <h2>📋 Respuestas ({numero})</h2>
-    <hr>
-    """
-
-    if not datos:
-        html += """
-        ⚠️ No hay respuestas aún<br><br>
-        """
-
-        html += f"""
-        DEBUG tipo usado: {numero}
-        """
-
-        return html
-
-    for palabra, respuesta in datos:
-
-        html += f"""
-        <div style="
-            background:white;
-            padding:20px;
-            margin-bottom:15px;
-            border-radius:12px;
-            box-shadow:0 2px 8px rgba(0,0,0,0.08);
-        ">
-
-            <b>{palabra}</b><br><br>
-
-            {respuesta}<br><br>
-
-            <a href="/editar_form?palabra={palabra}">
-                ✏️ Editar
-            </a>
-
-            <br><br>
-
-            <a href="/eliminar?palabra={palabra}">
-                ❌ Eliminar
-            </a>
-
-        </div>
-        """
-
-    return html
-
-
-# =========================
-# 🔥 AGREGAR RESPUESTA
-# =========================
-@main.route("/agregar_form")
-def agregar_form():
-
-    if "tipo" not in session:
-        return redirect("/login")
-
-    return """
-    <h2>➕ Nueva respuesta</h2>
-
-    <form action="/agregar">
-
-        Palabra:<br>
-        <input name="palabra"><br><br>
-
-        Respuesta:<br>
-
-        <textarea
-            name="respuesta"
-            rows="8"
-            cols="40"></textarea><br><br>
-
-        <button>
-            Guardar
-        </button>
-
-    </form>
-    """
-
-
-@main.route("/agregar")
-def agregar():
-
-    if "tipo" not in session:
-        return redirect("/login")
-
-    numero = session["tipo"]
-    business_id = session.get("business_id")
-    if business_id is None:
-        business_id = _resolver_business_id_desde_tipo(numero)
-
-    palabra = request.args.get("palabra")
-    respuesta = request.args.get("respuesta")
-
-    if not palabra or not respuesta:
-        return "❌ Faltan datos"
-
-    guardar_respuesta(
-        numero,
-        palabra.lower().strip(),
-        respuesta,
-        business_id=business_id
-    )
-
-    return redirect("/respuestas")
-
-
-# =========================
-# 🔥 EDITAR RESPUESTA
-# =========================
-@main.route("/editar_form")
-def editar_form():
-
-    if "tipo" not in session:
-        return redirect("/login")
-
-    numero = session["tipo"]
-    business_id = session.get("business_id")
-    if business_id is None:
-        business_id = _resolver_business_id_desde_tipo(numero)
-
-    palabra = request.args.get("palabra")
-
-    datos = obtener_respuestas(numero, business_id=business_id)
-
-    respuesta_actual = ""
-
-    for p, r in datos:
-
-        if p == palabra:
-            respuesta_actual = r
-            break
-
-    return f"""
-    <h2>✏️ Editar respuesta</h2>
-
-    <form action="/editar">
-
-        <input
-            type="hidden"
-            name="palabra"
-            value="{palabra}"
-        >
-
-        Palabra:<br><br>
-
-        <b>{palabra}</b><br><br>
-
-        Respuesta:<br><br>
-
-        <textarea
-            name="respuesta"
-            rows="10"
-            cols="50">{respuesta_actual}</textarea>
-
-        <br><br>
-
-        <button>
-            Guardar cambios
-        </button>
-
-    </form>
-    """
-
-
-@main.route("/editar")
-def editar():
-
-    if "tipo" not in session:
-        return redirect("/login")
-
-    numero = session["tipo"]
-    business_id = session.get("business_id")
-    if business_id is None:
-        business_id = _resolver_business_id_desde_tipo(numero)
-
-    palabra = request.args.get("palabra")
-    respuesta = request.args.get("respuesta")
-
-    if not palabra or not respuesta:
-        return "❌ Faltan datos"
-
-    palabra_limpia = palabra.lower().strip()
-
-    eliminar_respuesta(numero, palabra_limpia, business_id=business_id)
-
-    guardar_respuesta(
-        numero,
-        palabra_limpia,
-        respuesta,
-        business_id=business_id
-    )
-
-    return redirect("/respuestas")
-
-
-# =========================
-# 🔥 ELIMINAR RESPUESTA
-# =========================
-@main.route("/eliminar")
-def eliminar():
-
-    if "tipo" not in session:
-        return redirect("/login")
-
-    numero = session["tipo"]
-    business_id = session.get("business_id")
-    if business_id is None:
-        business_id = _resolver_business_id_desde_tipo(numero)
-
-    palabra = request.args.get("palabra")
-
-    eliminar_respuesta(
-        numero,
-        palabra,
-        business_id=business_id
-    )
-
-    return redirect("/respuestas")
-
-
-# =========================
-# 🔥 ELIMINAR CLIENTE
-# =========================
-@main.route("/eliminar_cliente")
-def eliminar_cliente_route():
-
-    if "tipo" not in session:
-        return redirect("/login")
-
-    username = request.args.get("username")
-
-    ok = eliminar_cliente(username)
-
-    if not ok:
-        return "❌ No encontrado"
-
-    return "✅ Eliminado"
+    return redirect(url_for("main.login"))
