@@ -564,7 +564,6 @@ def webhook():
         print(f"🏢 NEGOCIO: {negocio} | business_id: {business_id}")
 
         # =========================
-        # =========================
         # 🔥 GUARDAR
         # =========================
         try:
@@ -581,6 +580,9 @@ def webhook():
             negocio,
             business_id=business_id
         )
+
+        resp = MessagingResponse()
+        msg = resp.message()
 
         # =========================
         # 🔥 ESTADO DB
