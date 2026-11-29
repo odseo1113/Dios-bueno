@@ -22,11 +22,12 @@ from database import (
 import os
 
 SETUP_SECRET = os.getenv("SETUP_SECRET", "dev_secret_123")
+NUMERO_NEGOCIO_DEFAULT = normalizar_numero("3229252177") or "3229252177"
 
 print("🚀 VERSION FINAL PRODUCCION")
 print("🔥 BOT VENTAS + CITAS ACTIVADO")
 
-main = Blueprint('main', __name__)
+main = Blueprint("main", __name__)
 
 
 def _resolver_business_id_desde_tipo(tipo_valor):
@@ -38,6 +39,26 @@ def _resolver_business_id_desde_tipo(tipo_valor):
     return None
 
 
+def _buscar_respuesta_con_respaldo(negocio, clave, business_id=None):
+    candidatos_negocio = []
+    for cand in [negocio, normalizar_numero(negocio) if negocio else None, NUMERO_NEGOCIO_DEFAULT]:
+        if cand and cand not in candidatos_negocio:
+            candidatos_negocio.append(cand)
+
+    for cand in candidatos_negocio:
+        resp_texto = obtener_respuesta(cand, clave, business_id=business_id)
+        if resp_texto:
+            return resp_texto
+
+    if business_id is not None:
+        for cand in candidatos_negocio:
+            resp_texto = obtener_respuesta(cand, clave, business_id=None)
+            if resp_texto:
+                return resp_texto
+
+    return None
+
+
 # =========================
 # 🔹 BASICO
 # =========================
@@ -46,9 +67,11 @@ def _resolver_business_id_desde_tipo(tipo_valor):
 def home():
     return "BOT OK 🚀"
 
+
 @main.route("/ping")
 def ping():
     return "pong"
+
 
 # =========================
 # 🔥 REGISTRO
@@ -76,6 +99,7 @@ def registro_form():
 
     </form>
     """
+
 
 @main.route("/registro", methods=["POST"])
 def registro():
@@ -156,6 +180,7 @@ def registro():
     </a>
     """
 
+
 # =========================
 # 🔐 LOGIN
 # =========================
@@ -180,6 +205,7 @@ def login_form():
     </form>
     """
 
+
 @main.route("/login", methods=["POST"])
 def login():
 
@@ -199,12 +225,14 @@ def login():
 
     return "❌ Credenciales incorrectas"
 
+
 @main.route("/logout")
 def logout():
 
     session.clear()
 
     return redirect("/login")
+
 
 # =========================
 # 🔥 PANEL PROFESIONAL
@@ -242,7 +270,7 @@ def panel():
 
         total_mensajes = cursor.fetchone()[0]
 
-    except:
+    except Exception:
         total_mensajes = 0
 
     # =========================
@@ -264,7 +292,7 @@ def panel():
 
         total_clientes = cursor.fetchone()[0]
 
-    except:
+    except Exception:
         total_clientes = 0
 
     # =========================
@@ -286,7 +314,7 @@ def panel():
 
         total_citas = cursor.fetchone()[0]
 
-    except:
+    except Exception:
         total_citas = 0
 
     conn.close()
@@ -415,6 +443,7 @@ def panel():
     </html>
     """
 
+
 # =========================
 # 🔥 CLIENTES
 # =========================
@@ -483,6 +512,7 @@ def ver_clientes():
 
     return html
 
+
 # =========================
 # 🔥 WEBHOOK
 # =========================
@@ -508,27 +538,31 @@ def webhook():
         print("🔥 WEBHOOK HIT")
         print(f"📩 MSG: {incoming_msg}")
 
-        # # =========================
+        # =========================
         # 🔥 NEGOCIO
         # =========================
-        NUMERO_NEGOCIO_DEFAULT = "3229252177"
-
         negocio_info = obtener_negocio_por_numero_destino(numero_twilio) if numero_twilio else None
         business_id = negocio_info.get("business_id") if negocio_info else None
 
         if negocio_info and negocio_info.get("whatsapp_number"):
-            negocio = negocio_info["whatsapp_number"]
+            negocio = normalizar_numero(negocio_info["whatsapp_number"]) or negocio_info["whatsapp_number"]
         else:
-            negocio = obtener_negocio_por_cliente(user_number, business_id=business_id)
-            if not negocio:
+            negocio_cliente = obtener_negocio_por_cliente(user_number, business_id=business_id)
+            negocio_cliente_norm = normalizar_numero(negocio_cliente) if negocio_cliente else None
+
+            if negocio_cliente_norm and negocio_cliente_norm != numero_twilio:
+                negocio = negocio_cliente_norm
+            else:
                 negocio = NUMERO_NEGOCIO_DEFAULT
-            if business_id is None and negocio:
+
+            info_default = obtener_negocio_por_numero_destino(negocio)
+            if info_default and info_default.get("business_id") is not None:
+                business_id = info_default["business_id"]
+            elif business_id is None and negocio:
                 business_id = _resolver_business_id_desde_tipo(negocio)
 
         print(f"🏢 NEGOCIO: {negocio} | business_id: {business_id}")
 
-
-        
         # =========================
         # 🔥 GUARDAR
         # =========================
@@ -593,7 +627,7 @@ def webhook():
         # =========================
         # 🔥 RESPUESTA
         # =========================
-        respuesta = obtener_respuesta(
+        respuesta = _buscar_respuesta_con_respaldo(
             negocio,
             incoming_msg,
             business_id=business_id
@@ -601,7 +635,7 @@ def webhook():
 
         if not respuesta:
 
-            respuesta = obtener_respuesta(
+            respuesta = _buscar_respuesta_con_respaldo(
                 negocio,
                 "hola",
                 business_id=business_id
@@ -609,6 +643,8 @@ def webhook():
 
         if not respuesta:
             respuesta = "👋 Hola, el bot está activo"
+
+        print(f"📋 RESPUESTA_ENCONTRADA: {bool(respuesta and respuesta != '👋 Hola, el bot está activo')}")
 
         msg.body(respuesta)
 
@@ -625,6 +661,7 @@ def webhook():
         resp.message("❌ Error interno")
 
         return str(resp)
+
 
 # =========================
 # 🔥 CITAS
@@ -692,6 +729,7 @@ def ver_citas():
 
     return html
 
+
 # =========================
 # 🔥 RESPUESTAS
 # =========================
@@ -758,6 +796,7 @@ def ver_respuestas():
 
     return html
 
+
 # =========================
 # 🔥 AGREGAR RESPUESTA
 # =========================
@@ -789,6 +828,7 @@ def agregar_form():
     </form>
     """
 
+
 @main.route("/agregar")
 def agregar():
 
@@ -814,6 +854,7 @@ def agregar():
     )
 
     return redirect("/respuestas")
+
 
 # =========================
 # 🔥 EDITAR RESPUESTA
@@ -872,6 +913,7 @@ def editar_form():
     </form>
     """
 
+
 @main.route("/editar")
 def editar():
 
@@ -889,16 +931,19 @@ def editar():
     if not palabra or not respuesta:
         return "❌ Faltan datos"
 
-    eliminar_respuesta(numero, palabra, business_id=business_id)
+    palabra_limpia = palabra.lower().strip()
+
+    eliminar_respuesta(numero, palabra_limpia, business_id=business_id)
 
     guardar_respuesta(
         numero,
-        palabra.lower().strip(),
+        palabra_limpia,
         respuesta,
         business_id=business_id
     )
 
     return redirect("/respuestas")
+
 
 # =========================
 # 🔥 ELIMINAR RESPUESTA
@@ -923,6 +968,7 @@ def eliminar():
     )
 
     return redirect("/respuestas")
+
 
 # =========================
 # 🔥 ELIMINAR CLIENTE
