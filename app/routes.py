@@ -34,7 +34,7 @@ def _resolver_business_id(numero_destino, numero_cliente):
     try:
         previo = obtener_negocio_por_cliente(numero_cliente)
         if previo and previo[0]:
-            return previo[0], previo[1] or numero_destino or NUMERO_NEGOCIO_DEFAULT
+            return int(previo[0]), previo[1] or numero_destino or NUMERO_NEGOCIO_DEFAULT
     except Exception as e:
         print(f"⚠️ Aviso resolviendo cliente previo: {e}")
 
@@ -49,12 +49,12 @@ def _resolver_business_id(numero_destino, numero_cliente):
             """, (numero_destino, f"%{numero_destino[-10:]}"))
             row = cursor.fetchone()
             if row:
-                return row[0], row[1]
+                return int(row[0]), row[1]
 
         cursor.execute("SELECT id, whatsapp_number FROM businesses ORDER BY id DESC LIMIT 1")
         ultimo = cursor.fetchone()
         if ultimo:
-            return ultimo[0], ultimo[1] or NUMERO_NEGOCIO_DEFAULT
+            return int(ultimo[0]), ultimo[1] or NUMERO_NEGOCIO_DEFAULT
     finally:
         conn.close()
 
@@ -166,15 +166,6 @@ def webhook():
 
         user_number = normalizar_numero(from_raw)
         to_number = normalizar_numero(to_raw)
-
-        business_id, negocio = _resolver_business_id(to_number, user_number)
-
-        try:
-            registrar_cliente(user_number, negocio, business_id=business_id)
-            guardar_mensaje(user_number, negocio, incoming_msg, es_bot=False, business_id=business_id)
-        except Exception as e_log:
-            print(f"⚠️ Aviso registrando mensaje entrante: {e_log}")
-
         texto_lower = incoming_msg.lower()
 
         if texto_lower.startswith("cambiar "):
@@ -191,10 +182,12 @@ def webhook():
                 encontrado = cursor.fetchone()
                 if encontrado:
                     nuevo_id, nuevo_nombre, nuevo_num = encontrado
-                    registrar_cliente(user_number, nuevo_num or negocio, business_id=nuevo_id)
+                    nuevo_id = int(nuevo_id)
+                    num_usar = nuevo_num or to_number or NUMERO_NEGOCIO_DEFAULT
+                    registrar_cliente(user_number, num_usar, business_id=nuevo_id, forzar_negocio=True)
                     limpiar_estado(user_number, business_id=nuevo_id)
                     reply_text = f"🔄 Cambiado al negocio: *{nuevo_nombre}*.\nEscribe *hola* para ver su menú."
-                    guardar_mensaje(user_number, nuevo_num or negocio, reply_text, es_bot=True, business_id=nuevo_id)
+                    guardar_mensaje(user_number, num_usar, reply_text, es_bot=True, business_id=nuevo_id)
                     resp.message(reply_text)
                     return str(resp)
                 else:
@@ -206,6 +199,14 @@ def webhook():
                 raise
             finally:
                 conn.close()
+
+        business_id, negocio = _resolver_business_id(to_number, user_number)
+
+        try:
+            registrar_cliente(user_number, negocio, business_id=business_id, forzar_negocio=False)
+            guardar_mensaje(user_number, negocio, incoming_msg, es_bot=False, business_id=business_id)
+        except Exception as e_log:
+            print(f"⚠️ Aviso registrando mensaje entrante: {e_log}")
 
         estado_actual = obtener_estado(user_number, business_id=business_id)
 
@@ -228,6 +229,7 @@ def webhook():
             establecer_estado(user_number, negocio, "esperando_fecha", business_id=business_id)
             reply_text = (
                 "📅 ¡Perfecto! Vamos a agendar tu cita.\n\n"
+                "Días disponibles: *Lunes a Sábado* (próximos días: Hoy, Mañana, Miércoles, Jueves, Viernes, Sábado).\n"
                 "Por favor escribe el *día y la hora* en que deseas venir (ejemplo: _Mañana a las 3:00 PM_):"
             )
             guardar_mensaje(user_number, negocio, reply_text, es_bot=True, business_id=business_id)
