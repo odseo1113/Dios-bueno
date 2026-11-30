@@ -1,6 +1,5 @@
 import os
 import psycopg2
-from psycopg2 import OperationalError
 
 DATABASE_URL = os.getenv("DATABASE_URL")
 
@@ -78,7 +77,6 @@ def init_db():
                 UNIQUE (numero, business_id)
             )
         """)
-        # Eliminar restricción única antigua si existía
         cursor.execute("""
             ALTER TABLE clientes DROP CONSTRAINT IF EXISTS clientes_numero_key
         """)
@@ -129,7 +127,11 @@ def init_db():
             ON CONFLICT (id) DO NOTHING
         """)
         cursor.execute("""
-            SELECT setval(pg_get_serial_sequence('businesses', 'id'), COALESCE((SELECT MAX(id) FROM businesses), 1), true)
+            SELECT setval(
+                pg_get_serial_sequence('businesses', 'id'),
+                COALESCE((SELECT MAX(id) FROM businesses), 1),
+                true
+            )
         """)
 
         cursor.execute("""
@@ -155,6 +157,7 @@ def obtener_numero_disponible():
             SELECT numero
             FROM numeros_twilio
             WHERE en_uso = FALSE
+            ORDER BY id ASC
             LIMIT 1
         """)
         resultado = cursor.fetchone()
@@ -169,10 +172,22 @@ def obtener_numero_disponible():
             conn.commit()
             return numero
 
-        # Si no hay números libres, reutiliza el número base por defecto para no bloquear el registro SaaS
-        cursor.execute("SELECT numero FROM numeros_twilio LIMIT 1")
+        # Si no hay números libres, reutiliza el número base para no bloquear el registro SaaS
+        cursor.execute("SELECT numero FROM numeros_twilio ORDER BY id ASC LIMIT 1")
         fallback = cursor.fetchone()
-        return normalizar_numero(fallback[0]) if fallback else "573229252177"
+        numero_base = normalizar_numero(fallback[0]) if fallback else "573229252177"
+
+        cursor.execute("""
+            INSERT INTO numeros_twilio (numero, en_uso)
+            VALUES (%s, TRUE)
+            ON CONFLICT (numero) DO NOTHING
+        """, (numero_base,))
+        conn.commit()
+        return numero_base
+    except Exception as e:
+        conn.rollback()
+        print(f"⚠️ Aviso en obtener_numero_disponible: {e}")
+        return "573229252177"
     finally:
         conn.close()
 
@@ -190,6 +205,9 @@ def crear_negocio(nombre, whatsapp_number):
         biz_id = cursor.fetchone()[0]
         conn.commit()
         return biz_id
+    except Exception:
+        conn.rollback()
+        raise
     finally:
         conn.close()
 
@@ -217,6 +235,9 @@ def crear_cuenta(username, password, numero_twilio, numero_cliente=None, busines
         res_id = cursor.fetchone()[0]
         conn.commit()
         return res_id
+    except Exception:
+        conn.rollback()
+        raise
     finally:
         conn.close()
 
@@ -248,6 +269,9 @@ def guardar_respuesta(tipo, palabra, respuesta, business_id=1):
                 respuesta = EXCLUDED.respuesta
         """, (tipo, palabra, respuesta, business_id))
         conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
     finally:
         conn.close()
 
@@ -304,6 +328,9 @@ def eliminar_respuesta(respuesta_id, business_id):
             WHERE id = %s AND business_id = %s
         """, (respuesta_id, business_id))
         conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
     finally:
         conn.close()
 
@@ -322,6 +349,9 @@ def registrar_cliente(numero, negocio, business_id=1, nombre=None):
                 nombre = COALESCE(EXCLUDED.nombre, clientes.nombre)
         """, (numero, nombre, negocio, business_id))
         conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
     finally:
         conn.close()
 
@@ -369,6 +399,9 @@ def guardar_mensaje(cliente, negocio, mensaje, es_bot=False, business_id=1):
             VALUES (%s, %s, %s, %s, %s)
         """, (cliente, negocio, mensaje, es_bot, business_id))
         conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
     finally:
         conn.close()
 
@@ -387,6 +420,9 @@ def establecer_estado(cliente, negocio, estado, business_id=1):
                 actualizado = CURRENT_TIMESTAMP
         """, (cliente, negocio, estado, business_id))
         conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
     finally:
         conn.close()
 
@@ -416,6 +452,9 @@ def limpiar_estado(cliente, business_id=1):
             WHERE cliente = %s AND business_id = %s
         """, (cliente, business_id))
         conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
     finally:
         conn.close()
 
@@ -431,6 +470,9 @@ def guardar_cita(cliente, negocio, fecha, business_id=1):
             VALUES (%s, %s, %s, %s)
         """, (cliente, negocio, fecha, business_id))
         conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
     finally:
         conn.close()
 
