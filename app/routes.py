@@ -177,8 +177,9 @@ def webhook():
             cursor = conn.cursor()
             try:
                 cursor.execute("""
-                    SELECT id, nombre, whatsapp_number FROM businesses
-                    WHERE LOWER(nombre) LIKE %s
+                    SELECT id, COALESCE(NULLIF(name, ''), nombre), whatsapp_number
+                    FROM businesses
+                    WHERE LOWER(COALESCE(NULLIF(name, ''), nombre)) LIKE %s
                     ORDER BY id DESC LIMIT 1
                 """, (f"%{filtro}%",))
                 encontrado = cursor.fetchone()
@@ -293,7 +294,7 @@ def registro():
             <p><small>Tip: Usa un nombre con "canina" o "dog" para cargar plantillas de mascotas, o cualquier otro nombre para peluquería humana.</small></p>
             <form method="POST">
                 <label>Nombre del Negocio (Usuario):</label>
-                <input type="text" name="username" placeholder="Ej: peluqueria canina o salon estilo" required>
+                <input type="text" name="username" placeholder="Ej: peluqueria canina o Salon Estilo" required>
                 <label>Contraseña:</label>
                 <input type="password" name="password" required>
                 <label>Número WhatsApp:</label>
