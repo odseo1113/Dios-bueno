@@ -33,6 +33,24 @@ def _obtener_columnas_tabla(cursor, tabla):
     return {row[0] for row in cursor.fetchall()}
 
 
+def _col_usuario(cols):
+    if "username" in cols:
+        return "username"
+    if "nombre_usuario" in cols:
+        return "nombre_usuario"
+    return "username"
+
+
+def _col_clave(cols):
+    if "password" in cols:
+        return "password"
+    if "contraseña" in cols:
+        return "contraseña"
+    if "contrasena" in cols:
+        return "contrasena"
+    return "password"
+
+
 def init_db():
     conn = conectar()
     cursor = conn.cursor()
@@ -53,9 +71,7 @@ def init_db():
         cursor.execute("ALTER TABLE businesses ADD COLUMN IF NOT EXISTS tipo TEXT")
         cursor.execute("ALTER TABLE businesses ADD COLUMN IF NOT EXISTS whatsapp_number TEXT")
         cursor.execute("ALTER TABLE businesses ADD COLUMN IF NOT EXISTS creado TIMESTAMP DEFAULT CURRENT_TIMESTAMP")
-        cursor.execute("""
-            ALTER TABLE businesses DROP CONSTRAINT IF EXISTS businesses_whatsapp_number_key
-        """)
+        cursor.execute("ALTER TABLE businesses DROP CONSTRAINT IF EXISTS businesses_whatsapp_number_key")
         cursor.execute("""
             UPDATE businesses
             SET name = COALESCE(NULLIF(name, ''), NULLIF(nombre, ''), 'Negocio ' || id)
@@ -91,6 +107,14 @@ def init_db():
         cursor.execute("ALTER TABLE cuentas ADD COLUMN IF NOT EXISTS numero_twilio TEXT")
         cursor.execute("ALTER TABLE cuentas ADD COLUMN IF NOT EXISTS numero_cliente TEXT")
         cursor.execute("ALTER TABLE cuentas ADD COLUMN IF NOT EXISTS business_id INTEGER")
+
+        cols_cuentas = _obtener_columnas_tabla(cursor, "cuentas")
+        col_u = _col_usuario(cols_cuentas)
+        if col_u in cols_cuentas:
+            cursor.execute(f"""
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_cuentas_{col_u}_unique
+                ON cuentas ({col_u})
+            """)
 
         # 4. Tabla de respuestas (plantillas)
         cursor.execute("""
@@ -252,9 +276,7 @@ def crear_negocio(nombre, whatsapp_number):
     conn = conectar()
     cursor = conn.cursor()
     try:
-        cursor.execute("""
-            ALTER TABLE businesses DROP CONSTRAINT IF EXISTS businesses_whatsapp_number_key
-        """)
+        cursor.execute("ALTER TABLE businesses DROP CONSTRAINT IF EXISTS businesses_whatsapp_number_key")
         conn.commit()
 
         cols = _obtener_columnas_tabla(cursor, "businesses")
@@ -307,41 +329,38 @@ def crear_cuenta(username, password, numero_twilio, numero_cliente=None, busines
     cursor = conn.cursor()
     try:
         cols = _obtener_columnas_tabla(cursor, "cuentas")
-        col_u = "username" if "username" in cols else ("nombre_usuario" if "nombre_usuario" in cols else "username")
-        col_p = "password" if "password" in cols else ("contraseña" if "contraseña" in cols else ("contrasena" if "contrasena" in cols else "password"))
+        col_u = _col_usuario(cols)
+        col_p = _col_clave(cols)
 
-        campos = [col_u, col_p]
-        valores = [username, password]
-
+        datos = {
+            col_u: username,
+            col_p: password,
+        }
         if "numero_twilio" in cols:
-            campos.append("numero_twilio")
-            valores.append(numero_twilio)
+            datos["numero_twilio"] = numero_twilio
         if "numero_cliente" in cols:
-            campos.append("numero_cliente")
-            valores.append(numero_cliente)
+            datos["numero_cliente"] = numero_cliente
         if "business_id" in cols:
-            campos.append("business_id")
-            valores.append(business_id)
+            datos["business_id"] = business_id
 
-        placeholders = ", ".join(["%s"] * len(campos))
-        columnas_sql = ", ".join(campos)
-        updates_sql = ", ".join([f"{c} = EXCLUDED.{c}" for c in campos if c != col_u])
+        cursor.execute(f"SELECT id FROM cuentas WHERE {col_u} = %s LIMIT 1", (username,))
+        existente = cursor.fetchone()
 
-        if updates_sql:
-            sql = f"""
-                INSERT INTO cuentas ({columnas_sql})
-                VALUES ({placeholders})
-                ON CONFLICT ({col_u}) DO UPDATE SET
-                    {updates_sql}
-            """
+        if existente:
+            set_clauses = [f"{k} = %s" for k in datos.keys() if k != col_u]
+            valores_upd = [v for k, v in datos.items() if k != col_u] + [username]
+            cursor.execute(
+                f"UPDATE cuentas SET {', '.join(set_clauses)} WHERE {col_u} = %s",
+                valores_upd
+            )
         else:
-            sql = f"""
-                INSERT INTO cuentas ({columnas_sql})
-                VALUES ({placeholders})
-                ON CONFLICT ({col_u}) DO NOTHING
-            """
+            campos_sql = ", ".join(datos.keys())
+            placeholders = ", ".join(["%s"] * len(datos))
+            cursor.execute(
+                f"INSERT INTO cuentas ({campos_sql}) VALUES ({placeholders})",
+                list(datos.values())
+            )
 
-        cursor.execute(sql, valores)
         conn.commit()
         return business_id
     except Exception:
@@ -356,8 +375,8 @@ def validar_login(username, password):
     cursor = conn.cursor()
     try:
         cols = _obtener_columnas_tabla(cursor, "cuentas")
-        col_u = "username" if "username" in cols else ("nombre_usuario" if "nombre_usuario" in cols else "username")
-        col_p = "password" if "password" in cols else ("contraseña" if "contraseña" in cols else ("contrasena" if "contrasena" in cols else "password"))
+        col_u = _col_usuario(cols)
+        col_p = _col_clave(cols)
         col_num = "numero_twilio" if "numero_twilio" in cols else ("numero_cliente" if "numero_cliente" in cols else f"'{username}'")
         col_biz = "business_id" if "business_id" in cols else "1"
 
@@ -378,11 +397,22 @@ def guardar_respuesta(tipo, palabra, respuesta, business_id=1):
     cursor = conn.cursor()
     try:
         cursor.execute("""
-            INSERT INTO respuestas (tipo, palabra, respuesta, business_id)
-            VALUES (%s, %s, %s, %s)
-            ON CONFLICT (tipo, palabra, business_id) DO UPDATE SET
-                respuesta = EXCLUDED.respuesta
-        """, (tipo, palabra, respuesta, business_id))
+            SELECT id FROM respuestas
+            WHERE palabra = %s AND business_id = %s
+            LIMIT 1
+        """, (palabra, business_id))
+        row = cursor.fetchone()
+        if row:
+            cursor.execute("""
+                UPDATE respuestas
+                SET tipo = %s, respuesta = %s
+                WHERE id = %s
+            """, (tipo, respuesta, row[0]))
+        else:
+            cursor.execute("""
+                INSERT INTO respuestas (tipo, palabra, respuesta, business_id)
+                VALUES (%s, %s, %s, %s)
+            """, (tipo, palabra, respuesta, business_id))
         conn.commit()
     except Exception:
         conn.rollback()
@@ -457,12 +487,24 @@ def registrar_cliente(numero, negocio, business_id=1, nombre=None):
     cursor = conn.cursor()
     try:
         cursor.execute("""
-            INSERT INTO clientes (numero, nombre, negocio, business_id, ultimo_mensaje)
-            VALUES (%s, %s, %s, %s, CURRENT_TIMESTAMP)
-            ON CONFLICT (numero, business_id) DO UPDATE SET
-                ultimo_mensaje = CURRENT_TIMESTAMP,
-                nombre = COALESCE(EXCLUDED.nombre, clientes.nombre)
-        """, (numero, nombre, negocio, business_id))
+            SELECT id FROM clientes
+            WHERE numero = %s AND business_id = %s
+            LIMIT 1
+        """, (numero, business_id))
+        row = cursor.fetchone()
+        if row:
+            cursor.execute("""
+                UPDATE clientes
+                SET ultimo_mensaje = CURRENT_TIMESTAMP,
+                    negocio = COALESCE(%s, negocio),
+                    nombre = COALESCE(%s, nombre)
+                WHERE id = %s
+            """, (negocio, nombre, row[0]))
+        else:
+            cursor.execute("""
+                INSERT INTO clientes (numero, nombre, negocio, business_id, ultimo_mensaje)
+                VALUES (%s, %s, %s, %s, CURRENT_TIMESTAMP)
+            """, (numero, nombre, negocio, business_id))
         conn.commit()
     except Exception:
         conn.rollback()
@@ -528,12 +570,22 @@ def establecer_estado(cliente, negocio, estado, business_id=1):
     cursor = conn.cursor()
     try:
         cursor.execute("""
-            INSERT INTO estados (cliente, negocio, estado, business_id, actualizado)
-            VALUES (%s, %s, %s, %s, CURRENT_TIMESTAMP)
-            ON CONFLICT (cliente, business_id) DO UPDATE SET
-                estado = EXCLUDED.estado,
-                actualizado = CURRENT_TIMESTAMP
-        """, (cliente, negocio, estado, business_id))
+            SELECT id FROM estados
+            WHERE cliente = %s AND business_id = %s
+            LIMIT 1
+        """, (cliente, business_id))
+        row = cursor.fetchone()
+        if row:
+            cursor.execute("""
+                UPDATE estados
+                SET estado = %s, negocio = %s, actualizado = CURRENT_TIMESTAMP
+                WHERE id = %s
+            """, (estado, negocio, row[0]))
+        else:
+            cursor.execute("""
+                INSERT INTO estados (cliente, negocio, estado, business_id, actualizado)
+                VALUES (%s, %s, %s, %s, CURRENT_TIMESTAMP)
+            """, (cliente, negocio, estado, business_id))
         conn.commit()
     except Exception:
         conn.rollback()
