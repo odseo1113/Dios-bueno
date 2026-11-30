@@ -51,11 +51,22 @@ def _col_clave(cols):
     return "password"
 
 
-def _col_contacto(cols):
-    for cand in ["cliente", "numero", "telefono", "usuario", "from_number"]:
-        if cand in cols:
-            return cand
-    return "cliente"
+def _columnas_contacto_presentes(cols):
+    candidatos = ["cliente", "numero", "telefono", "usuario", "from_number"]
+    presentes = [c for c in candidatos if c in cols]
+    return presentes if presentes else ["cliente"]
+
+
+def _condicion_contacto(cols, cliente, params):
+    presentes = [c for c in ["cliente", "numero", "telefono", "usuario", "from_number"] if c in cols]
+    if not presentes:
+        params.append(cliente)
+        return "cliente = %s"
+    partes = []
+    for c in presentes:
+        partes.append(f"{c} = %s")
+        params.append(cliente)
+    return "(" + " OR ".join(partes) + ")"
 
 
 def init_db():
@@ -166,6 +177,7 @@ def init_db():
                 fecha TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
+        cursor.execute("ALTER TABLE mensajes ADD COLUMN IF NOT EXISTS cliente TEXT")
         cursor.execute("ALTER TABLE mensajes ADD COLUMN IF NOT EXISTS negocio TEXT")
         cursor.execute("ALTER TABLE mensajes ADD COLUMN IF NOT EXISTS business_id INTEGER")
 
@@ -181,6 +193,7 @@ def init_db():
                 UNIQUE (cliente, business_id)
             )
         """)
+        cursor.execute("ALTER TABLE estados ADD COLUMN IF NOT EXISTS cliente TEXT")
         cursor.execute("ALTER TABLE estados ADD COLUMN IF NOT EXISTS negocio TEXT")
         cursor.execute("ALTER TABLE estados ADD COLUMN IF NOT EXISTS business_id INTEGER")
         cursor.execute("ALTER TABLE estados ADD COLUMN IF NOT EXISTS actualizado TIMESTAMP DEFAULT CURRENT_TIMESTAMP")
@@ -197,6 +210,7 @@ def init_db():
                 creado TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
+        cursor.execute("ALTER TABLE citas ADD COLUMN IF NOT EXISTS cliente TEXT")
         cursor.execute("ALTER TABLE citas ADD COLUMN IF NOT EXISTS negocio TEXT")
         cursor.execute("ALTER TABLE citas ADD COLUMN IF NOT EXISTS business_id INTEGER")
 
@@ -604,11 +618,9 @@ def guardar_mensaje(cliente, negocio, mensaje, es_bot=False, business_id=1):
     cursor = conn.cursor()
     try:
         cols = _obtener_columnas_tabla(cursor, "mensajes")
-        col_c = _col_contacto(cols)
-        datos = {
-            col_c: cliente,
-            "mensaje": mensaje,
-        }
+        datos = {"mensaje": mensaje}
+        for c in _columnas_contacto_presentes(cols):
+            datos[c] = cliente
         if "negocio" in cols:
             datos["negocio"] = negocio
         if "es_bot" in cols:
@@ -634,21 +646,25 @@ def establecer_estado(cliente, negocio, estado, business_id=1):
     cursor = conn.cursor()
     try:
         cols = _obtener_columnas_tabla(cursor, "estados")
-        col_c = _col_contacto(cols)
         tiene_biz = "business_id" in cols
 
+        params_sel = []
+        cond_c = _condicion_contacto(cols, cliente, params_sel)
         if tiene_biz:
-            cursor.execute(
-                f"SELECT 1 FROM estados WHERE {col_c} = %s AND COALESCE(business_id, 1) = %s LIMIT 1",
-                (cliente, business_id)
-            )
+            where_sql = f"{cond_c} AND COALESCE(business_id, 1) = %s"
+            params_sel.append(business_id)
         else:
-            cursor.execute(f"SELECT 1 FROM estados WHERE {col_c} = %s LIMIT 1", (cliente,))
+            where_sql = cond_c
 
+        cursor.execute(f"SELECT 1 FROM estados WHERE {where_sql} LIMIT 1", params_sel)
         row = cursor.fetchone()
+
         if row:
             sets = ["estado = %s"]
             vals = [estado]
+            for c in _columnas_contacto_presentes(cols):
+                sets.append(f"{c} = %s")
+                vals.append(cliente)
             if "negocio" in cols:
                 sets.append("negocio = %s")
                 vals.append(negocio)
@@ -658,21 +674,24 @@ def establecer_estado(cliente, negocio, estado, business_id=1):
             if "actualizado" in cols:
                 sets.append("actualizado = CURRENT_TIMESTAMP")
 
+            params_upd = []
+            cond_upd = _condicion_contacto(cols, cliente, params_upd)
             if tiene_biz:
-                vals.extend([cliente, business_id])
-                cursor.execute(
-                    f"UPDATE estados SET {', '.join(sets)} WHERE {col_c} = %s AND COALESCE(business_id, 1) = %s",
-                    vals
-                )
+                where_upd = f"{cond_upd} AND COALESCE(business_id, 1) = %s"
+                params_upd.append(business_id)
             else:
-                vals.append(cliente)
-                cursor.execute(f"UPDATE estados SET {', '.join(sets)} WHERE {col_c} = %s", vals)
+                where_upd = cond_upd
+
+            cursor.execute(f"UPDATE estados SET {', '.join(sets)} WHERE {where_upd}", vals + params_upd)
         else:
-            datos = {col_c: cliente, "estado": estado}
+            datos = {"estado": estado}
+            for c in _columnas_contacto_presentes(cols):
+                datos[c] = cliente
             if "negocio" in cols:
                 datos["negocio"] = negocio
             if tiene_biz:
                 datos["business_id"] = business_id
+
             campos_sql = ", ".join(datos.keys())
             placeholders = ", ".join(["%s"] * len(datos))
             cursor.execute(f"INSERT INTO estados ({campos_sql}) VALUES ({placeholders})", list(datos.values()))
@@ -691,14 +710,15 @@ def obtener_estado(cliente, business_id=1):
     cursor = conn.cursor()
     try:
         cols = _obtener_columnas_tabla(cursor, "estados")
-        col_c = _col_contacto(cols)
+        params = []
+        cond_c = _condicion_contacto(cols, cliente, params)
         if "business_id" in cols:
-            cursor.execute(
-                f"SELECT estado FROM estados WHERE {col_c} = %s AND COALESCE(business_id, 1) = %s ORDER BY ctid DESC LIMIT 1",
-                (cliente, business_id)
-            )
+            where_sql = f"{cond_c} AND COALESCE(business_id, 1) = %s"
+            params.append(business_id)
         else:
-            cursor.execute(f"SELECT estado FROM estados WHERE {col_c} = %s ORDER BY ctid DESC LIMIT 1", (cliente,))
+            where_sql = cond_c
+
+        cursor.execute(f"SELECT estado FROM estados WHERE {where_sql} ORDER BY ctid DESC LIMIT 1", params)
         res = cursor.fetchone()
         return res[0] if res else None
     finally:
@@ -711,14 +731,15 @@ def limpiar_estado(cliente, business_id=1):
     cursor = conn.cursor()
     try:
         cols = _obtener_columnas_tabla(cursor, "estados")
-        col_c = _col_contacto(cols)
+        params = []
+        cond_c = _condicion_contacto(cols, cliente, params)
         if "business_id" in cols:
-            cursor.execute(
-                f"DELETE FROM estados WHERE {col_c} = %s AND COALESCE(business_id, 1) = %s",
-                (cliente, business_id)
-            )
+            where_sql = f"{cond_c} AND COALESCE(business_id, 1) = %s"
+            params.append(business_id)
         else:
-            cursor.execute(f"DELETE FROM estados WHERE {col_c} = %s", (cliente,))
+            where_sql = cond_c
+
+        cursor.execute(f"DELETE FROM estados WHERE {where_sql}", params)
         conn.commit()
     except Exception:
         conn.rollback()
@@ -734,11 +755,9 @@ def guardar_cita(cliente, negocio, fecha, business_id=1):
     cursor = conn.cursor()
     try:
         cols = _obtener_columnas_tabla(cursor, "citas")
-        col_c = _col_contacto(cols)
-        datos = {
-            col_c: cliente,
-            "fecha": fecha,
-        }
+        datos = {"fecha": fecha}
+        for c in _columnas_contacto_presentes(cols):
+            datos[c] = cliente
         if "negocio" in cols:
             datos["negocio"] = negocio
         if "business_id" in cols:
@@ -761,7 +780,7 @@ def listar_citas(business_id):
     try:
         cols = _obtener_columnas_tabla(cursor, "citas")
         col_id = "id" if "id" in cols else "0"
-        col_c = _col_contacto(cols)
+        col_c = _columnas_contacto_presentes(cols)[0]
         col_est = "estado" if "estado" in cols else "'pendiente'"
         col_cre = "creado" if "creado" in cols else "CURRENT_TIMESTAMP"
 
