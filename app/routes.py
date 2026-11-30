@@ -25,7 +25,6 @@ from database import (
 main = Blueprint("main", __name__)
 
 NUMERO_NEGOCIO_DEFAULT = os.getenv("NUMERO_NEGOCIO_DEFAULT", "573229252177")
-SETUP_SECRET = os.getenv("SETUP_SECRET", "dev_secret_123")
 
 
 def _resolver_business_id(numero_destino, numero_cliente):
@@ -232,7 +231,6 @@ def webhook():
         if respuesta_db:
             reply_text = respuesta_db
         else:
-            # Si no coincide con nada, intentar devolver el menú 'hola' o el saludo por defecto
             saludo_db = obtener_respuesta(negocio, "hola", business_id=business_id)
             reply_text = saludo_db if saludo_db else "👋 Hola, el bot está activo. Escribe *hola* para ver las opciones."
 
@@ -271,20 +269,31 @@ def registro():
         numero_cliente = request.form.get("numero_cliente", "").strip() or NUMERO_NEGOCIO_DEFAULT
 
         if not username or not password:
-            return render_template_string(BASE_STYLE + "<div class='container'>❌ Completa usuario y contraseña. <a href='/registro'>Volver</a></div>")
+            return render_template_string(
+                BASE_STYLE + "<div class='container'>❌ Completa usuario y contraseña. <a href='/registro'>Volver</a></div>"
+            )
 
-        numero_asignado = obtener_numero_disponible() or NUMERO_NEGOCIO_DEFAULT
-        business_id = crear_cuenta(username, password, numero_asignado, numero_cliente=numero_cliente)
-        _cargar_plantillas_iniciales(username, numero_asignado, business_id)
+        try:
+            numero_asignado = obtener_numero_disponible() or NUMERO_NEGOCIO_DEFAULT
+            business_id = crear_cuenta(username, password, numero_asignado, numero_cliente=numero_cliente)
+            _cargar_plantillas_iniciales(username, numero_asignado, business_id)
 
-        return render_template_string(BASE_STYLE + f"""
-            <div class="container">
-                <h2>✅ BOT ACTIVADO</h2>
-                <p>Negocio <b>{username}</b> creado correctamente (ID: {business_id}).</p>
-                <p>Se cargaron las plantillas iniciales (<code>hola</code>, <code>1</code>, <code>2</code>, <code>4</code>).</p>
-                <a class="btn" href="/login">Ir al login</a>
-            </div>
-        """)
+            return render_template_string(BASE_STYLE + f"""
+                <div class="container">
+                    <h2>✅ BOT ACTIVADO</h2>
+                    <p>Negocio <b>{username}</b> creado correctamente (ID: {business_id}).</p>
+                    <p>Se cargaron las plantillas iniciales (<code>hola</code>, <code>1</code>, <code>2</code>, <code>4</code>).</p>
+                    <a class="btn" href="/login">Ir al login</a>
+                </div>
+            """)
+        except Exception as e:
+            return render_template_string(BASE_STYLE + f"""
+                <div class="container">
+                    <h2>❌ Error al registrar</h2>
+                    <pre style="white-space: pre-wrap;">{e}</pre>
+                    <a class="btn btn-secondary" href="/registro">Volver</a>
+                </div>
+            """)
 
     return render_template_string(BASE_STYLE + """
         <div class="container">
@@ -292,7 +301,7 @@ def registro():
             <p><small>Tip: Usa un nombre con "canina" o "dog" para cargar plantillas de mascotas, o cualquier otro nombre para peluquería humana.</small></p>
             <form method="POST">
                 <label>Nombre del Negocio (Usuario):</label>
-                <input type="text" name="username" placeholder="Ej: Peluqueria Canina o Salon Estilo" required>
+                <input type="text" name="username" placeholder="Ej: peluqueria canina o salon estilo" required>
                 <label>Contraseña:</label>
                 <input type="password" name="password" required>
                 <label>Número WhatsApp:</label>
@@ -318,7 +327,9 @@ def login():
             session["business_id"] = cuenta[3]
             return redirect(url_for("main.panel"))
 
-        return render_template_string(BASE_STYLE + "<div class='container'>❌ Usuario o clave incorrectos. <a href='/login'>Intentar de nuevo</a></div>")
+        return render_template_string(
+            BASE_STYLE + "<div class='container'>❌ Usuario o clave incorrectos. <a href='/login'>Intentar de nuevo</a></div>"
+        )
 
     return render_template_string(BASE_STYLE + """
         <div class="container">
@@ -393,7 +404,12 @@ def agregar_form():
         palabra = request.form.get("palabra", "").strip().lower()
         respuesta = request.form.get("respuesta", "").strip()
         if palabra and respuesta:
-            guardar_respuesta(session.get("tipo", NUMERO_NEGOCIO_DEFAULT), palabra, respuesta, business_id=session["business_id"])
+            guardar_respuesta(
+                session.get("tipo", NUMERO_NEGOCIO_DEFAULT),
+                palabra,
+                respuesta,
+                business_id=session["business_id"]
+            )
             return redirect(url_for("main.ver_respuestas"))
 
     return render_template_string(BASE_STYLE + """
