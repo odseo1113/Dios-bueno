@@ -198,21 +198,40 @@ def init_db():
         cursor.execute("ALTER TABLE estados ADD COLUMN IF NOT EXISTS business_id INTEGER")
         cursor.execute("ALTER TABLE estados ADD COLUMN IF NOT EXISTS actualizado TIMESTAMP DEFAULT CURRENT_TIMESTAMP")
 
-        # 8. Tabla de citas
+        # 8. Tabla de citas (con servicio y precio para control de caja)
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS citas (
                 id SERIAL PRIMARY KEY,
                 cliente TEXT NOT NULL,
                 negocio TEXT,
+                servicio TEXT,
+                precio NUMERIC(12, 2) DEFAULT 0,
                 fecha TEXT NOT NULL,
                 estado TEXT DEFAULT 'pendiente',
                 business_id INTEGER REFERENCES businesses(id) ON DELETE CASCADE,
                 creado TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
+        cursor.execute("ALTER TABLE citas ADD COLUMN IF NOT EXISTS id SERIAL")
         cursor.execute("ALTER TABLE citas ADD COLUMN IF NOT EXISTS cliente TEXT")
         cursor.execute("ALTER TABLE citas ADD COLUMN IF NOT EXISTS negocio TEXT")
+        cursor.execute("ALTER TABLE citas ADD COLUMN IF NOT EXISTS servicio TEXT")
+        cursor.execute("ALTER TABLE citas ADD COLUMN IF NOT EXISTS precio NUMERIC(12, 2) DEFAULT 0")
+        cursor.execute("ALTER TABLE citas ADD COLUMN IF NOT EXISTS estado TEXT DEFAULT 'pendiente'")
         cursor.execute("ALTER TABLE citas ADD COLUMN IF NOT EXISTS business_id INTEGER")
+        cursor.execute("ALTER TABLE citas ADD COLUMN IF NOT EXISTS creado TIMESTAMP DEFAULT CURRENT_TIMESTAMP")
+
+        # 9. Tabla de servicios por negocio (catálogo dinámico con precios)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS servicios (
+                id SERIAL PRIMARY KEY,
+                business_id INTEGER REFERENCES businesses(id) ON DELETE CASCADE,
+                nombre TEXT NOT NULL,
+                precio NUMERIC(12, 2) NOT NULL DEFAULT 0,
+                orden INTEGER DEFAULT 1,
+                activo BOOLEAN DEFAULT TRUE
+            )
+        """)
 
         cols = _obtener_columnas_tabla(cursor, "businesses")
         campos_base = ["id"]
@@ -420,6 +439,95 @@ def validar_login(username, password):
             WHERE {col_u} = %s AND {col_p} = %s
         """, (username, password))
         return cursor.fetchone()
+    finally:
+        conn.close()
+
+
+def inicializar_servicios_defecto(business_id, es_canina=False):
+    conn = conectar()
+    cursor = conn.cursor()
+    try:
+        cursor.execute("SELECT COUNT(*) FROM servicios WHERE business_id = %s", (business_id,))
+        if cursor.fetchone()[0] > 0:
+            return
+
+        if es_canina:
+            items = [
+                ("Baño completo", 25000, 1),
+                ("Corte de pelo", 30000, 2),
+                ("Corte de uñas", 12000, 3),
+                ("Limpieza de oídos", 12000, 4),
+                ("Combo completo (Baño + Corte + Uñas + Oídos)", 45000, 5),
+            ]
+        else:
+            items = [
+                ("Corte de cabello", 20000, 1),
+                ("Corte + Barba", 30000, 2),
+                ("Solo Barba", 15000, 3),
+                ("Cepillado / Planchado", 25000, 4),
+                ("Colorimetría / Tratamientos capilares", 45000, 5),
+                ("Manicure y pedicure", 22000, 6),
+            ]
+
+        for nombre, precio, orden in items:
+            cursor.execute("""
+                INSERT INTO servicios (business_id, nombre, precio, orden, activo)
+                VALUES (%s, %s, %s, %s, TRUE)
+            """, (business_id, nombre, precio, orden))
+
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def listar_servicios(business_id):
+    conn = conectar()
+    cursor = conn.cursor()
+    try:
+        cursor.execute("""
+            SELECT id, nombre, precio, orden
+            FROM servicios
+            WHERE business_id = %s AND activo = TRUE
+            ORDER BY orden ASC, id ASC
+        """, (business_id,))
+        return cursor.fetchall()
+    finally:
+        conn.close()
+
+
+def agregar_servicio(business_id, nombre, precio):
+    conn = conectar()
+    cursor = conn.cursor()
+    try:
+        cursor.execute("SELECT COALESCE(MAX(orden), 0) + 1 FROM servicios WHERE business_id = %s", (business_id,))
+        siguiente_orden = cursor.fetchone()[0]
+        cursor.execute("""
+            INSERT INTO servicios (business_id, nombre, precio, orden, activo)
+            VALUES (%s, %s, %s, %s, TRUE)
+        """, (business_id, nombre.strip(), float(precio), siguiente_orden))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def eliminar_servicio(servicio_id, business_id):
+    conn = conectar()
+    cursor = conn.cursor()
+    try:
+        cursor.execute("""
+            DELETE FROM servicios
+            WHERE id = %s AND business_id = %s
+        """, (servicio_id, business_id))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
     finally:
         conn.close()
 
@@ -748,7 +856,7 @@ def limpiar_estado(cliente, business_id=1):
         conn.close()
 
 
-def guardar_cita(cliente, negocio, fecha, business_id=1):
+def guardar_cita(cliente, negocio, fecha, business_id=1, servicio="", precio=0, estado="pendiente"):
     cliente = normalizar_numero(cliente)
     negocio = normalizar_numero(negocio)
     conn = conectar()
@@ -760,12 +868,35 @@ def guardar_cita(cliente, negocio, fecha, business_id=1):
             datos[c] = cliente
         if "negocio" in cols:
             datos["negocio"] = negocio
+        if "servicio" in cols:
+            datos["servicio"] = servicio
+        if "precio" in cols:
+            datos["precio"] = float(precio or 0)
+        if "estado" in cols:
+            datos["estado"] = estado
         if "business_id" in cols:
             datos["business_id"] = business_id
 
         campos_sql = ", ".join(datos.keys())
         placeholders = ", ".join(["%s"] * len(datos))
         cursor.execute(f"INSERT INTO citas ({campos_sql}) VALUES ({placeholders})", list(datos.values()))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def actualizar_estado_cita(cita_id, nuevo_estado, business_id):
+    conn = conectar()
+    cursor = conn.cursor()
+    try:
+        cursor.execute("""
+            UPDATE citas
+            SET estado = %s
+            WHERE id = %s AND business_id = %s
+        """, (nuevo_estado, cita_id, business_id))
         conn.commit()
     except Exception:
         conn.rollback()
@@ -781,15 +912,45 @@ def listar_citas(business_id):
         cols = _obtener_columnas_tabla(cursor, "citas")
         col_id = "id" if "id" in cols else "0"
         col_c = _columnas_contacto_presentes(cols)[0]
-        col_est = "estado" if "estado" in cols else "'pendiente'"
+        col_srv = "COALESCE(servicio, '')" if "servicio" in cols else "''"
+        col_pre = "COALESCE(precio, 0)" if "precio" in cols else "0"
+        col_est = "COALESCE(estado, 'pendiente')" if "estado" in cols else "'pendiente'"
         col_cre = "creado" if "creado" in cols else "CURRENT_TIMESTAMP"
 
         cursor.execute(f"""
-            SELECT {col_id}, {col_c}, fecha, {col_est}, {col_cre}
+            SELECT {col_id}, {col_c}, {col_srv}, {col_pre}, fecha, {col_est}, {col_cre}
             FROM citas
             WHERE business_id = %s
             ORDER BY ctid DESC
         """, (business_id,))
         return cursor.fetchall()
+    finally:
+        conn.close()
+
+
+def obtener_resumen_ingresos(business_id):
+    conn = conectar()
+    cursor = conn.cursor()
+    try:
+        cols = _obtener_columnas_tabla(cursor, "citas")
+        if "precio" not in cols:
+            return {"cobrado_hoy": 0, "pendiente_hoy": 0, "cobrado_total": 0, "citas_hoy": 0}
+
+        cursor.execute("""
+            SELECT
+                COALESCE(SUM(CASE WHEN estado = 'completada' AND DATE(creado) = CURRENT_DATE THEN precio ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN estado = 'pendiente' AND DATE(creado) = CURRENT_DATE THEN precio ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN estado = 'completada' THEN precio ELSE 0 END), 0),
+                COUNT(CASE WHEN DATE(creado) = CURRENT_DATE AND estado != 'cancelada' THEN 1 END)
+            FROM citas
+            WHERE business_id = %s
+        """, (business_id,))
+        row = cursor.fetchone()
+        return {
+            "cobrado_hoy": float(row[0] or 0),
+            "pendiente_hoy": float(row[1] or 0),
+            "cobrado_total": float(row[2] or 0),
+            "citas_hoy": int(row[3] or 0),
+        }
     finally:
         conn.close()
