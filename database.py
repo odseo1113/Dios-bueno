@@ -166,7 +166,6 @@ def init_db():
                 fecha TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
-        cursor.execute("ALTER TABLE mensajes ADD COLUMN IF NOT EXISTS cliente TEXT")
         cursor.execute("ALTER TABLE mensajes ADD COLUMN IF NOT EXISTS negocio TEXT")
         cursor.execute("ALTER TABLE mensajes ADD COLUMN IF NOT EXISTS business_id INTEGER")
 
@@ -182,7 +181,6 @@ def init_db():
                 UNIQUE (cliente, business_id)
             )
         """)
-        cursor.execute("ALTER TABLE estados ADD COLUMN IF NOT EXISTS cliente TEXT")
         cursor.execute("ALTER TABLE estados ADD COLUMN IF NOT EXISTS negocio TEXT")
         cursor.execute("ALTER TABLE estados ADD COLUMN IF NOT EXISTS business_id INTEGER")
         cursor.execute("ALTER TABLE estados ADD COLUMN IF NOT EXISTS actualizado TIMESTAMP DEFAULT CURRENT_TIMESTAMP")
@@ -199,7 +197,6 @@ def init_db():
                 creado TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
-        cursor.execute("ALTER TABLE citas ADD COLUMN IF NOT EXISTS cliente TEXT")
         cursor.execute("ALTER TABLE citas ADD COLUMN IF NOT EXISTS negocio TEXT")
         cursor.execute("ALTER TABLE citas ADD COLUMN IF NOT EXISTS business_id INTEGER")
 
@@ -365,7 +362,7 @@ def crear_cuenta(username, password, numero_twilio, numero_cliente=None, busines
         if "business_id" in cols:
             datos["business_id"] = business_id
 
-        cursor.execute(f"SELECT id FROM cuentas WHERE {col_u} = %s LIMIT 1", (username,))
+        cursor.execute(f"SELECT 1 FROM cuentas WHERE {col_u} = %s LIMIT 1", (username,))
         existente = cursor.fetchone()
 
         if existente:
@@ -399,11 +396,12 @@ def validar_login(username, password):
         cols = _obtener_columnas_tabla(cursor, "cuentas")
         col_u = _col_usuario(cols)
         col_p = _col_clave(cols)
+        col_id = "id" if "id" in cols else "1"
         col_num = "numero_twilio" if "numero_twilio" in cols else ("numero_cliente" if "numero_cliente" in cols else f"'{username}'")
         col_biz = "business_id" if "business_id" in cols else "1"
 
         cursor.execute(f"""
-            SELECT id, {col_u}, {col_num}, {col_biz}
+            SELECT {col_id}, {col_u}, {col_num}, {col_biz}
             FROM cuentas
             WHERE {col_u} = %s AND {col_p} = %s
         """, (username, password))
@@ -419,7 +417,7 @@ def guardar_respuesta(tipo, palabra, respuesta, business_id=1):
     cursor = conn.cursor()
     try:
         cursor.execute("""
-            SELECT id FROM respuestas
+            SELECT 1 FROM respuestas
             WHERE palabra = %s AND business_id = %s
             LIMIT 1
         """, (palabra, business_id))
@@ -428,8 +426,8 @@ def guardar_respuesta(tipo, palabra, respuesta, business_id=1):
             cursor.execute("""
                 UPDATE respuestas
                 SET tipo = %s, respuesta = %s
-                WHERE id = %s
-            """, (tipo, respuesta, row[0]))
+                WHERE palabra = %s AND business_id = %s
+            """, (tipo, respuesta, palabra, business_id))
         else:
             cursor.execute("""
                 INSERT INTO respuestas (tipo, palabra, respuesta, business_id)
@@ -453,16 +451,18 @@ def obtener_respuesta(tipo, palabra, business_id=None):
             cursor.execute("""
                 SELECT respuesta FROM respuestas
                 WHERE palabra = %s AND business_id = %s
+                ORDER BY ctid DESC
                 LIMIT 1
             """, (palabra, business_id))
             res = cursor.fetchone()
             if res:
                 return res[0]
+            return None
 
         cursor.execute("""
             SELECT respuesta FROM respuestas
             WHERE palabra = %s AND (tipo = %s OR tipo LIKE %s)
-            ORDER BY id DESC
+            ORDER BY ctid DESC
             LIMIT 1
         """, (palabra, tipo, f"%{tipo[-10:]}" if len(tipo) >= 10 else tipo))
         res = cursor.fetchone()
@@ -475,11 +475,13 @@ def listar_respuestas(business_id):
     conn = conectar()
     cursor = conn.cursor()
     try:
-        cursor.execute("""
-            SELECT id, palabra, respuesta
+        cols = _obtener_columnas_tabla(cursor, "respuestas")
+        col_id = "id" if "id" in cols else "0"
+        cursor.execute(f"""
+            SELECT {col_id}, palabra, respuesta
             FROM respuestas
             WHERE business_id = %s
-            ORDER BY id ASC
+            ORDER BY palabra ASC
         """, (business_id,))
         return cursor.fetchall()
     finally:
@@ -502,7 +504,7 @@ def eliminar_respuesta(respuesta_id, business_id):
         conn.close()
 
 
-def registrar_cliente(numero, negocio, business_id=1, nombre=None):
+def registrar_cliente(numero, negocio, business_id=1, nombre=None, forzar_negocio=False):
     numero = normalizar_numero(numero)
     negocio = normalizar_numero(negocio)
     conn = conectar()
@@ -516,8 +518,17 @@ def registrar_cliente(numero, negocio, business_id=1, nombre=None):
         if "ultimo_mensaje" not in cols:
             cursor.execute("ALTER TABLE clientes ADD COLUMN IF NOT EXISTS ultimo_mensaje TIMESTAMP DEFAULT CURRENT_TIMESTAMP")
 
+        if forzar_negocio:
+            cursor.execute("DELETE FROM clientes WHERE numero = %s", (numero,))
+            cursor.execute("""
+                INSERT INTO clientes (numero, nombre, negocio, business_id, ultimo_mensaje)
+                VALUES (%s, %s, %s, %s, CURRENT_TIMESTAMP)
+            """, (numero, nombre, negocio, business_id))
+            conn.commit()
+            return
+
         cursor.execute("""
-            SELECT id FROM clientes
+            SELECT 1 FROM clientes
             WHERE numero = %s AND COALESCE(business_id, 1) = %s
             LIMIT 1
         """, (numero, business_id))
@@ -529,8 +540,8 @@ def registrar_cliente(numero, negocio, business_id=1, nombre=None):
                     negocio = COALESCE(%s, negocio),
                     business_id = COALESCE(business_id, %s),
                     nombre = COALESCE(%s, nombre)
-                WHERE id = %s
-            """, (negocio, business_id, nombre, row[0]))
+                WHERE numero = %s AND COALESCE(business_id, 1) = %s
+            """, (negocio, business_id, nombre, numero, business_id))
         else:
             cursor.execute("""
                 INSERT INTO clientes (numero, nombre, negocio, business_id, ultimo_mensaje)
@@ -552,13 +563,13 @@ def obtener_negocio_por_cliente(numero_cliente):
         cols = _obtener_columnas_tabla(cursor, "clientes")
         col_biz = "business_id" if "business_id" in cols else "1"
         col_neg = "negocio" if "negocio" in cols else "NULL"
-        col_ord = "ultimo_mensaje" if "ultimo_mensaje" in cols else "id"
+        col_ord = "ultimo_mensaje" if "ultimo_mensaje" in cols else "ctid"
 
         cursor.execute(f"""
             SELECT {col_biz}, {col_neg}
             FROM clientes
             WHERE numero = %s
-            ORDER BY {col_ord} DESC
+            ORDER BY {col_ord} DESC, ctid DESC
             LIMIT 1
         """, (numero_cliente,))
         return cursor.fetchone()
@@ -571,14 +582,15 @@ def listar_clientes(business_id):
     cursor = conn.cursor()
     try:
         cols = _obtener_columnas_tabla(cursor, "clientes")
+        col_id = "id" if "id" in cols else "0"
         col_nom = "nombre" if "nombre" in cols else "NULL"
         col_ult = "ultimo_mensaje" if "ultimo_mensaje" in cols else "CURRENT_TIMESTAMP"
 
         cursor.execute(f"""
-            SELECT id, numero, {col_nom}, {col_ult}
+            SELECT {col_id}, numero, {col_nom}, {col_ult}
             FROM clientes
             WHERE business_id = %s
-            ORDER BY id DESC
+            ORDER BY ctid DESC
         """, (business_id,))
         return cursor.fetchall()
     finally:
@@ -627,11 +639,11 @@ def establecer_estado(cliente, negocio, estado, business_id=1):
 
         if tiene_biz:
             cursor.execute(
-                f"SELECT id FROM estados WHERE {col_c} = %s AND COALESCE(business_id, 1) = %s LIMIT 1",
+                f"SELECT 1 FROM estados WHERE {col_c} = %s AND COALESCE(business_id, 1) = %s LIMIT 1",
                 (cliente, business_id)
             )
         else:
-            cursor.execute(f"SELECT id FROM estados WHERE {col_c} = %s LIMIT 1", (cliente,))
+            cursor.execute(f"SELECT 1 FROM estados WHERE {col_c} = %s LIMIT 1", (cliente,))
 
         row = cursor.fetchone()
         if row:
@@ -645,8 +657,16 @@ def establecer_estado(cliente, negocio, estado, business_id=1):
                 vals.append(business_id)
             if "actualizado" in cols:
                 sets.append("actualizado = CURRENT_TIMESTAMP")
-            vals.append(row[0])
-            cursor.execute(f"UPDATE estados SET {', '.join(sets)} WHERE id = %s", vals)
+
+            if tiene_biz:
+                vals.extend([cliente, business_id])
+                cursor.execute(
+                    f"UPDATE estados SET {', '.join(sets)} WHERE {col_c} = %s AND COALESCE(business_id, 1) = %s",
+                    vals
+                )
+            else:
+                vals.append(cliente)
+                cursor.execute(f"UPDATE estados SET {', '.join(sets)} WHERE {col_c} = %s", vals)
         else:
             datos = {col_c: cliente, "estado": estado}
             if "negocio" in cols:
@@ -674,11 +694,11 @@ def obtener_estado(cliente, business_id=1):
         col_c = _col_contacto(cols)
         if "business_id" in cols:
             cursor.execute(
-                f"SELECT estado FROM estados WHERE {col_c} = %s AND COALESCE(business_id, 1) = %s LIMIT 1",
+                f"SELECT estado FROM estados WHERE {col_c} = %s AND COALESCE(business_id, 1) = %s ORDER BY ctid DESC LIMIT 1",
                 (cliente, business_id)
             )
         else:
-            cursor.execute(f"SELECT estado FROM estados WHERE {col_c} = %s LIMIT 1", (cliente,))
+            cursor.execute(f"SELECT estado FROM estados WHERE {col_c} = %s ORDER BY ctid DESC LIMIT 1", (cliente,))
         res = cursor.fetchone()
         return res[0] if res else None
     finally:
@@ -740,15 +760,16 @@ def listar_citas(business_id):
     cursor = conn.cursor()
     try:
         cols = _obtener_columnas_tabla(cursor, "citas")
+        col_id = "id" if "id" in cols else "0"
         col_c = _col_contacto(cols)
         col_est = "estado" if "estado" in cols else "'pendiente'"
         col_cre = "creado" if "creado" in cols else "CURRENT_TIMESTAMP"
 
         cursor.execute(f"""
-            SELECT id, {col_c}, fecha, {col_est}, {col_cre}
+            SELECT {col_id}, {col_c}, fecha, {col_est}, {col_cre}
             FROM citas
             WHERE business_id = %s
-            ORDER BY id DESC
+            ORDER BY ctid DESC
         """, (business_id,))
         return cursor.fetchall()
     finally:
