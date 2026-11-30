@@ -51,6 +51,13 @@ def _col_clave(cols):
     return "password"
 
 
+def _col_contacto(cols):
+    for cand in ["cliente", "numero", "telefono", "usuario", "from_number"]:
+        if cand in cols:
+            return cand
+    return "cliente"
+
+
 def init_db():
     conn = conectar()
     cursor = conn.cursor()
@@ -159,6 +166,7 @@ def init_db():
                 fecha TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
+        cursor.execute("ALTER TABLE mensajes ADD COLUMN IF NOT EXISTS cliente TEXT")
         cursor.execute("ALTER TABLE mensajes ADD COLUMN IF NOT EXISTS negocio TEXT")
         cursor.execute("ALTER TABLE mensajes ADD COLUMN IF NOT EXISTS business_id INTEGER")
 
@@ -174,8 +182,10 @@ def init_db():
                 UNIQUE (cliente, business_id)
             )
         """)
+        cursor.execute("ALTER TABLE estados ADD COLUMN IF NOT EXISTS cliente TEXT")
         cursor.execute("ALTER TABLE estados ADD COLUMN IF NOT EXISTS negocio TEXT")
         cursor.execute("ALTER TABLE estados ADD COLUMN IF NOT EXISTS business_id INTEGER")
+        cursor.execute("ALTER TABLE estados ADD COLUMN IF NOT EXISTS actualizado TIMESTAMP DEFAULT CURRENT_TIMESTAMP")
 
         # 8. Tabla de citas
         cursor.execute("""
@@ -189,6 +199,7 @@ def init_db():
                 creado TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
+        cursor.execute("ALTER TABLE citas ADD COLUMN IF NOT EXISTS cliente TEXT")
         cursor.execute("ALTER TABLE citas ADD COLUMN IF NOT EXISTS negocio TEXT")
         cursor.execute("ALTER TABLE citas ADD COLUMN IF NOT EXISTS business_id INTEGER")
 
@@ -497,9 +508,13 @@ def registrar_cliente(numero, negocio, business_id=1, nombre=None):
     conn = conectar()
     cursor = conn.cursor()
     try:
-        cursor.execute("ALTER TABLE clientes ADD COLUMN IF NOT EXISTS negocio TEXT")
-        cursor.execute("ALTER TABLE clientes ADD COLUMN IF NOT EXISTS business_id INTEGER")
-        cursor.execute("ALTER TABLE clientes ADD COLUMN IF NOT EXISTS ultimo_mensaje TIMESTAMP DEFAULT CURRENT_TIMESTAMP")
+        cols = _obtener_columnas_tabla(cursor, "clientes")
+        if "negocio" not in cols:
+            cursor.execute("ALTER TABLE clientes ADD COLUMN IF NOT EXISTS negocio TEXT")
+        if "business_id" not in cols:
+            cursor.execute("ALTER TABLE clientes ADD COLUMN IF NOT EXISTS business_id INTEGER")
+        if "ultimo_mensaje" not in cols:
+            cursor.execute("ALTER TABLE clientes ADD COLUMN IF NOT EXISTS ultimo_mensaje TIMESTAMP DEFAULT CURRENT_TIMESTAMP")
 
         cursor.execute("""
             SELECT id FROM clientes
@@ -576,10 +591,22 @@ def guardar_mensaje(cliente, negocio, mensaje, es_bot=False, business_id=1):
     conn = conectar()
     cursor = conn.cursor()
     try:
-        cursor.execute("""
-            INSERT INTO mensajes (cliente, negocio, mensaje, es_bot, business_id)
-            VALUES (%s, %s, %s, %s, %s)
-        """, (cliente, negocio, mensaje, es_bot, business_id))
+        cols = _obtener_columnas_tabla(cursor, "mensajes")
+        col_c = _col_contacto(cols)
+        datos = {
+            col_c: cliente,
+            "mensaje": mensaje,
+        }
+        if "negocio" in cols:
+            datos["negocio"] = negocio
+        if "es_bot" in cols:
+            datos["es_bot"] = es_bot
+        if "business_id" in cols:
+            datos["business_id"] = business_id
+
+        campos_sql = ", ".join(datos.keys())
+        placeholders = ", ".join(["%s"] * len(datos))
+        cursor.execute(f"INSERT INTO mensajes ({campos_sql}) VALUES ({placeholders})", list(datos.values()))
         conn.commit()
     except Exception:
         conn.rollback()
@@ -594,23 +621,42 @@ def establecer_estado(cliente, negocio, estado, business_id=1):
     conn = conectar()
     cursor = conn.cursor()
     try:
-        cursor.execute("""
-            SELECT id FROM estados
-            WHERE cliente = %s AND business_id = %s
-            LIMIT 1
-        """, (cliente, business_id))
+        cols = _obtener_columnas_tabla(cursor, "estados")
+        col_c = _col_contacto(cols)
+        tiene_biz = "business_id" in cols
+
+        if tiene_biz:
+            cursor.execute(
+                f"SELECT id FROM estados WHERE {col_c} = %s AND COALESCE(business_id, 1) = %s LIMIT 1",
+                (cliente, business_id)
+            )
+        else:
+            cursor.execute(f"SELECT id FROM estados WHERE {col_c} = %s LIMIT 1", (cliente,))
+
         row = cursor.fetchone()
         if row:
-            cursor.execute("""
-                UPDATE estados
-                SET estado = %s, negocio = %s, actualizado = CURRENT_TIMESTAMP
-                WHERE id = %s
-            """, (estado, negocio, row[0]))
+            sets = ["estado = %s"]
+            vals = [estado]
+            if "negocio" in cols:
+                sets.append("negocio = %s")
+                vals.append(negocio)
+            if tiene_biz:
+                sets.append("business_id = COALESCE(business_id, %s)")
+                vals.append(business_id)
+            if "actualizado" in cols:
+                sets.append("actualizado = CURRENT_TIMESTAMP")
+            vals.append(row[0])
+            cursor.execute(f"UPDATE estados SET {', '.join(sets)} WHERE id = %s", vals)
         else:
-            cursor.execute("""
-                INSERT INTO estados (cliente, negocio, estado, business_id, actualizado)
-                VALUES (%s, %s, %s, %s, CURRENT_TIMESTAMP)
-            """, (cliente, negocio, estado, business_id))
+            datos = {col_c: cliente, "estado": estado}
+            if "negocio" in cols:
+                datos["negocio"] = negocio
+            if tiene_biz:
+                datos["business_id"] = business_id
+            campos_sql = ", ".join(datos.keys())
+            placeholders = ", ".join(["%s"] * len(datos))
+            cursor.execute(f"INSERT INTO estados ({campos_sql}) VALUES ({placeholders})", list(datos.values()))
+
         conn.commit()
     except Exception:
         conn.rollback()
@@ -624,10 +670,15 @@ def obtener_estado(cliente, business_id=1):
     conn = conectar()
     cursor = conn.cursor()
     try:
-        cursor.execute("""
-            SELECT estado FROM estados
-            WHERE cliente = %s AND business_id = %s
-        """, (cliente, business_id))
+        cols = _obtener_columnas_tabla(cursor, "estados")
+        col_c = _col_contacto(cols)
+        if "business_id" in cols:
+            cursor.execute(
+                f"SELECT estado FROM estados WHERE {col_c} = %s AND COALESCE(business_id, 1) = %s LIMIT 1",
+                (cliente, business_id)
+            )
+        else:
+            cursor.execute(f"SELECT estado FROM estados WHERE {col_c} = %s LIMIT 1", (cliente,))
         res = cursor.fetchone()
         return res[0] if res else None
     finally:
@@ -639,10 +690,15 @@ def limpiar_estado(cliente, business_id=1):
     conn = conectar()
     cursor = conn.cursor()
     try:
-        cursor.execute("""
-            DELETE FROM estados
-            WHERE cliente = %s AND business_id = %s
-        """, (cliente, business_id))
+        cols = _obtener_columnas_tabla(cursor, "estados")
+        col_c = _col_contacto(cols)
+        if "business_id" in cols:
+            cursor.execute(
+                f"DELETE FROM estados WHERE {col_c} = %s AND COALESCE(business_id, 1) = %s",
+                (cliente, business_id)
+            )
+        else:
+            cursor.execute(f"DELETE FROM estados WHERE {col_c} = %s", (cliente,))
         conn.commit()
     except Exception:
         conn.rollback()
@@ -657,10 +713,20 @@ def guardar_cita(cliente, negocio, fecha, business_id=1):
     conn = conectar()
     cursor = conn.cursor()
     try:
-        cursor.execute("""
-            INSERT INTO citas (cliente, negocio, fecha, business_id)
-            VALUES (%s, %s, %s, %s)
-        """, (cliente, negocio, fecha, business_id))
+        cols = _obtener_columnas_tabla(cursor, "citas")
+        col_c = _col_contacto(cols)
+        datos = {
+            col_c: cliente,
+            "fecha": fecha,
+        }
+        if "negocio" in cols:
+            datos["negocio"] = negocio
+        if "business_id" in cols:
+            datos["business_id"] = business_id
+
+        campos_sql = ", ".join(datos.keys())
+        placeholders = ", ".join(["%s"] * len(datos))
+        cursor.execute(f"INSERT INTO citas ({campos_sql}) VALUES ({placeholders})", list(datos.values()))
         conn.commit()
     except Exception:
         conn.rollback()
@@ -673,11 +739,16 @@ def listar_citas(business_id):
     conn = conectar()
     cursor = conn.cursor()
     try:
-        cursor.execute("""
-            SELECT id, cliente, fecha, estado, creado
+        cols = _obtener_columnas_tabla(cursor, "citas")
+        col_c = _col_contacto(cols)
+        col_est = "estado" if "estado" in cols else "'pendiente'"
+        col_cre = "creado" if "creado" in cols else "CURRENT_TIMESTAMP"
+
+        cursor.execute(f"""
+            SELECT id, {col_c}, fecha, {col_est}, {col_cre}
             FROM citas
             WHERE business_id = %s
-            ORDER BY creado DESC
+            ORDER BY id DESC
         """, (business_id,))
         return cursor.fetchall()
     finally:
