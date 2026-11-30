@@ -33,6 +33,24 @@ def _obtener_columnas_tabla(cursor, tabla):
     return {row[0] for row in cursor.fetchall()}
 
 
+def _col_usuario(cols):
+    if "username" in cols:
+        return "username"
+    if "nombre_usuario" in cols:
+        return "nombre_usuario"
+    return "username"
+
+
+def _col_clave(cols):
+    if "password" in cols:
+        return "password"
+    if "contraseña" in cols:
+        return "contraseña"
+    if "contrasena" in cols:
+        return "contrasena"
+    return "password"
+
+
 def init_db():
     conn = conectar()
     cursor = conn.cursor()
@@ -48,26 +66,11 @@ def init_db():
                 creado TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
-        cursor.execute("""
-            ALTER TABLE businesses
-            ADD COLUMN IF NOT EXISTS name TEXT
-        """)
-        cursor.execute("""
-            ALTER TABLE businesses
-            ADD COLUMN IF NOT EXISTS nombre TEXT
-        """)
-        cursor.execute("""
-            ALTER TABLE businesses
-            ADD COLUMN IF NOT EXISTS tipo TEXT
-        """)
-        cursor.execute("""
-            ALTER TABLE businesses
-            ADD COLUMN IF NOT EXISTS whatsapp_number TEXT
-        """)
-        cursor.execute("""
-            ALTER TABLE businesses
-            ADD COLUMN IF NOT EXISTS creado TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        """)
+        cursor.execute("ALTER TABLE businesses ADD COLUMN IF NOT EXISTS name TEXT")
+        cursor.execute("ALTER TABLE businesses ADD COLUMN IF NOT EXISTS nombre TEXT")
+        cursor.execute("ALTER TABLE businesses ADD COLUMN IF NOT EXISTS tipo TEXT")
+        cursor.execute("ALTER TABLE businesses ADD COLUMN IF NOT EXISTS whatsapp_number TEXT")
+        cursor.execute("ALTER TABLE businesses ADD COLUMN IF NOT EXISTS creado TIMESTAMP DEFAULT CURRENT_TIMESTAMP")
         cursor.execute("""
             UPDATE businesses
             SET name = COALESCE(NULLIF(name, ''), NULLIF(nombre, ''), 'Negocio ' || id)
@@ -100,6 +103,9 @@ def init_db():
                 creado TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
+        cursor.execute("ALTER TABLE cuentas ADD COLUMN IF NOT EXISTS numero_twilio TEXT")
+        cursor.execute("ALTER TABLE cuentas ADD COLUMN IF NOT EXISTS numero_cliente TEXT")
+        cursor.execute("ALTER TABLE cuentas ADD COLUMN IF NOT EXISTS business_id INTEGER")
 
         # 4. Tabla de respuestas (plantillas)
         cursor.execute("""
@@ -125,9 +131,7 @@ def init_db():
                 UNIQUE (numero, business_id)
             )
         """)
-        cursor.execute("""
-            ALTER TABLE clientes DROP CONSTRAINT IF EXISTS clientes_numero_key
-        """)
+        cursor.execute("ALTER TABLE clientes DROP CONSTRAINT IF EXISTS clientes_numero_key")
 
         # 6. Tabla de mensajes (historial)
         cursor.execute("""
@@ -312,19 +316,44 @@ def crear_cuenta(username, password, numero_twilio, numero_cliente=None, busines
     conn = conectar()
     cursor = conn.cursor()
     try:
-        cursor.execute("""
-            INSERT INTO cuentas (username, password, numero_twilio, numero_cliente, business_id)
-            VALUES (%s, %s, %s, %s, %s)
-            ON CONFLICT (username) DO UPDATE SET
-                password = EXCLUDED.password,
-                numero_twilio = EXCLUDED.numero_twilio,
-                numero_cliente = EXCLUDED.numero_cliente,
-                business_id = EXCLUDED.business_id
-            RETURNING business_id
-        """, (username, password, numero_twilio, numero_cliente, business_id))
-        res_id = cursor.fetchone()[0]
+        cols = _obtener_columnas_tabla(cursor, "cuentas")
+        col_u = _col_usuario(cols)
+        col_p = _col_clave(cols)
+
+        campos = [col_u, col_p]
+        valores = [username, password]
+
+        if "numero_twilio" in cols:
+            campos.append("numero_twilio")
+            valores.append(numero_twilio)
+        if "numero_cliente" in cols:
+            campos.append("numero_cliente")
+            valores.append(numero_cliente)
+        if "business_id" in cols:
+            campos.append("business_id")
+            valores.append(business_id)
+
+        placeholders = ", ".join(["%s"] * len(campos))
+        columnas_sql = ", ".join(campos)
+        updates_sql = ", ".join([f"{c} = EXCLUDED.{c}" for c in campos if c != col_u])
+
+        if updates_sql:
+            sql = f"""
+                INSERT INTO cuentas ({columnas_sql})
+                VALUES ({placeholders})
+                ON CONFLICT ({col_u}) DO UPDATE SET
+                    {updates_sql}
+            """
+        else:
+            sql = f"""
+                INSERT INTO cuentas ({columnas_sql})
+                VALUES ({placeholders})
+                ON CONFLICT ({col_u}) DO NOTHING
+            """
+
+        cursor.execute(sql, valores)
         conn.commit()
-        return res_id
+        return business_id
     except Exception:
         conn.rollback()
         raise
@@ -336,10 +365,16 @@ def validar_login(username, password):
     conn = conectar()
     cursor = conn.cursor()
     try:
-        cursor.execute("""
-            SELECT id, username, numero_twilio, business_id
+        cols = _obtener_columnas_tabla(cursor, "cuentas")
+        col_u = _col_usuario(cols)
+        col_p = _col_clave(cols)
+        col_num = "numero_twilio" if "numero_twilio" in cols else ("numero_cliente" if "numero_cliente" in cols else f"'{username}'")
+        col_biz = "business_id" if "business_id" in cols else "1"
+
+        cursor.execute(f"""
+            SELECT id, {col_u}, {col_num}, {col_biz}
             FROM cuentas
-            WHERE username = %s AND password = %s
+            WHERE {col_u} = %s AND {col_p} = %s
         """, (username, password))
         return cursor.fetchone()
     finally:
