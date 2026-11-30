@@ -294,7 +294,7 @@ def registro():
             <p><small>Tip: Usa un nombre con "canina" o "dog" para cargar plantillas de mascotas, o cualquier otro nombre para peluquería humana.</small></p>
             <form method="POST">
                 <label>Nombre del Negocio (Usuario):</label>
-                <input type="text" name="username" placeholder="Ej: peluqueria canina o Salon Estilo" required>
+                <input type="text" name="username" placeholder="Ej: peluqueria canina o Salón Estilo" required>
                 <label>Contraseña:</label>
                 <input type="password" name="password" required>
                 <label>Número WhatsApp:</label>
