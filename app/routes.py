@@ -26,6 +26,28 @@ main = Blueprint("main", __name__)
 
 NUMERO_NEGOCIO_DEFAULT = os.getenv("NUMERO_NEGOCIO_DEFAULT", "573229252177")
 
+SERVICIOS_CANINA = {
+    "1": "Baño completo",
+    "2": "Corte de pelo",
+    "3": "Corte de uñas",
+    "4": "Limpieza de oídos",
+    "5": "Combo completo (Baño + Corte + Uñas + Oídos)",
+}
+
+SERVICIOS_SALON = {
+    "1": "Corte de cabello",
+    "2": "Corte + Barba",
+    "3": "Solo Barba",
+    "4": "Cepillado / Planchado",
+    "5": "Colorimetría / Tratamientos capilares",
+    "6": "Manicure y pedicure",
+}
+
+
+def _es_canina(texto):
+    t = (texto or "").lower()
+    return any(p in t for p in ["canina", "perro", "mascota", "dog", "pet"])
+
 
 def _resolver_business_id(numero_destino, numero_cliente):
     numero_destino = normalizar_numero(numero_destino)
@@ -62,8 +84,7 @@ def _resolver_business_id(numero_destino, numero_cliente):
 
 
 def _cargar_plantillas_iniciales(username, numero_negocio, business_id):
-    nombre_lower = username.lower()
-    es_canina = any(p in nombre_lower for p in ["canina", "perro", "mascota", "dog", "pet"])
+    es_canina = _es_canina(username)
 
     if es_canina:
         guardar_respuesta(
@@ -83,11 +104,12 @@ def _cargar_plantillas_iniciales(username, numero_negocio, business_id):
             numero_negocio,
             "1",
             "🐶 Nuestros servicios:\n\n"
-            "🛁 Baño completo\n"
-            "✂️ Corte de pelo\n"
-            "💅 Corte de uñas\n"
-            "🫧 Limpieza de oídos\n\n"
-            "👉 Escribe 3 para agendar",
+            "1. Baño completo\n"
+            "2. Corte de pelo\n"
+            "3. Corte de uñas\n"
+            "4. Limpieza de oídos\n"
+            "5. Combo completo\n\n"
+            "👉 Escribe *3* para agendar",
             business_id=business_id
         )
         guardar_respuesta(
@@ -97,14 +119,14 @@ def _cargar_plantillas_iniciales(username, numero_negocio, business_id):
             "🐕 Pequeño: desde $25.000\n"
             "🐕 Mediano: desde $30.000\n"
             "🐕 Grande: desde $40.000\n\n"
-            "👉 Escribe 3 para agendar",
+            "👉 Escribe *3* para agendar",
             business_id=business_id
         )
         guardar_respuesta(
             numero_negocio,
             "4",
             "📍 Estamos ubicados en el centro, a dos cuadras del parque principal.\n\n"
-            "👉 Escribe 3 para agendar",
+            "👉 Escribe *3* para agendar",
             business_id=business_id
         )
     else:
@@ -124,21 +146,26 @@ def _cargar_plantillas_iniciales(username, numero_negocio, business_id):
             numero_negocio,
             "1",
             "✂️ Nuestros servicios:\n\n"
-            "💇‍♂️ Corte de cabello y barba\n"
-            "💇‍♀️ Corte, cepillado y planchado\n"
-            "🎨 Colorimetría y tratamientos capilares\n"
-            "💅 Manicure y pedicure\n\n"
-            "👉 Escribe 3 para agendar tu turno",
+            "1. Corte de cabello\n"
+            "2. Corte + Barba\n"
+            "3. Solo Barba\n"
+            "4. Cepillado / Planchado\n"
+            "5. Colorimetría / Tratamientos capilares\n"
+            "6. Manicure y pedicure\n\n"
+            "👉 Escribe *3* para agendar tu turno",
             business_id=business_id
         )
         guardar_respuesta(
             numero_negocio,
             "2",
             "💰 Lista de precios:\n\n"
-            "✂️ Corte general: desde $20.000\n"
-            "🧔 Corte + Barba: desde $30.000\n"
-            "💆‍♀️ Cepillado / Planchado: desde $25.000\n\n"
-            "👉 Escribe 3 para agendar tu turno",
+            "1. Corte de cabello: desde $20.000\n"
+            "2. Corte + Barba: desde $30.000\n"
+            "3. Solo Barba: desde $15.000\n"
+            "4. Cepillado / Planchado: desde $25.000\n"
+            "5. Colorimetría / Tratamientos: desde $45.000\n"
+            "6. Manicure y pedicure: desde $22.000\n\n"
+            "👉 Escribe *3* para agendar tu turno",
             business_id=business_id
         )
         guardar_respuesta(
@@ -146,9 +173,38 @@ def _cargar_plantillas_iniciales(username, numero_negocio, business_id):
             "4",
             "📍 Ubicación: Calle Principal #10-20\n"
             "🕒 Horario: Lunes a Sábado de 9:00 AM a 7:00 PM\n\n"
-            "👉 Escribe 3 para agendar",
+            "👉 Escribe *3* para agendar",
             business_id=business_id
         )
+
+
+def _obtener_info_negocio(business_id):
+    conn = conectar()
+    cursor = conn.cursor()
+    try:
+        cursor.execute("""
+            SELECT COALESCE(NULLIF(name, ''), nombre, 'Negocio ' || id), COALESCE(tipo, ''), whatsapp_number
+            FROM businesses
+            WHERE id = %s
+            LIMIT 1
+        """, (business_id,))
+        row = cursor.fetchone()
+        if row:
+            return row[0], row[1], row[2]
+        return f"Negocio {business_id}", "", NUMERO_NEGOCIO_DEFAULT
+    finally:
+        conn.close()
+
+
+def _menu_servicios_agendar(nombre_negocio, tipo_negocio):
+    catalogo = SERVICIOS_CANINA if _es_canina(f"{nombre_negocio} {tipo_negocio}") else SERVICIOS_SALON
+    lineas = [f"*{k}.* {v}" for k, v in catalogo.items()]
+    return (
+        "✂️ *¿Qué servicio necesitas?*\n"
+        "Responde con el *número* del servicio:\n\n"
+        + "\n".join(lineas)
+        + "\n\n_(Escribe *cancelar* para salir)_"
+    ), catalogo
 
 
 @main.route("/")
@@ -186,6 +242,8 @@ def webhook():
                     num_usar = nuevo_num or to_number or NUMERO_NEGOCIO_DEFAULT
                     registrar_cliente(user_number, num_usar, business_id=nuevo_id, forzar_negocio=True)
                     limpiar_estado(user_number, business_id=nuevo_id)
+                    if not obtener_respuesta(num_usar, "hola", business_id=nuevo_id):
+                        _cargar_plantillas_iniciales(nuevo_nombre, num_usar, nuevo_id)
                     reply_text = f"🔄 Cambiado al negocio: *{nuevo_nombre}*.\nEscribe *hola* para ver su menú."
                     guardar_mensaje(user_number, num_usar, reply_text, es_bot=True, business_id=nuevo_id)
                     resp.message(reply_text)
@@ -201,6 +259,8 @@ def webhook():
                 conn.close()
 
         business_id, negocio = _resolver_business_id(to_number, user_number)
+        nombre_negocio, tipo_negocio, num_negocio_db = _obtener_info_negocio(business_id)
+        negocio = num_negocio_db or negocio or NUMERO_NEGOCIO_DEFAULT
 
         try:
             registrar_cliente(user_number, negocio, business_id=business_id, forzar_negocio=False)
@@ -210,28 +270,62 @@ def webhook():
 
         estado_actual = obtener_estado(user_number, business_id=business_id)
 
-        if texto_lower in ["cancelar", "salir", "menu", "menú"]:
+        if texto_lower in ["cancelar", "salir"]:
+            limpiar_estado(user_number, business_id=business_id)
+            reply_text = "❌ Agendamiento cancelado. Escribe *hola* para ver el menú principal."
+            guardar_mensaje(user_number, negocio, reply_text, es_bot=True, business_id=business_id)
+            resp.message(reply_text)
+            return str(resp)
+
+        if texto_lower in ["menu", "menú"]:
             limpiar_estado(user_number, business_id=business_id)
             estado_actual = None
 
-        if estado_actual == "esperando_fecha":
-            guardar_cita(user_number, negocio, incoming_msg, business_id=business_id)
+        if estado_actual == "esperando_servicio":
+            _, catalogo = _menu_servicios_agendar(nombre_negocio, tipo_negocio)
+            servicio_elegido = catalogo.get(texto_lower)
+            if not servicio_elegido:
+                for _, nombre_srv in catalogo.items():
+                    if texto_lower == nombre_srv.lower():
+                        servicio_elegido = nombre_srv
+                        break
+            if not servicio_elegido:
+                reply_text = (
+                    "⚠️ Opción de servicio no válida. Responde con el *número* del servicio "
+                    "(por ejemplo *1*, *2*, *3*...) o escribe *cancelar*."
+                )
+                guardar_mensaje(user_number, negocio, reply_text, es_bot=True, business_id=business_id)
+                resp.message(reply_text)
+                return str(resp)
+
+            establecer_estado(user_number, negocio, f"esperando_fecha:{servicio_elegido}", business_id=business_id)
+            reply_text = (
+                f"✅ Servicio elegido: *{servicio_elegido}*\n\n"
+                "📅 Días disponibles: *Lunes a Sábado* (Hoy, Mañana, Miércoles, Jueves, Viernes, Sábado).\n"
+                "Escribe el *día y la hora* en que deseas venir (ejemplo: _Mañana a las 3:00 PM_):"
+            )
+            guardar_mensaje(user_number, negocio, reply_text, es_bot=True, business_id=business_id)
+            resp.message(reply_text)
+            return str(resp)
+
+        if estado_actual and estado_actual.startswith("esperando_fecha:"):
+            servicio_elegido = estado_actual.split(":", 1)[1]
+            detalle_cita = f"{servicio_elegido} - {incoming_msg}"
+            guardar_cita(user_number, negocio, detalle_cita, business_id=business_id)
             limpiar_estado(user_number, business_id=business_id)
             reply_text = (
-                f"✅ ¡Cita agendada para *{incoming_msg}*!\n\n"
-                "Te esperamos. Si necesitas algo más, escribe *hola*."
+                "✅ ¡Cita agendada!\n\n"
+                f"✂️ Servicio: *{servicio_elegido}*\n"
+                f"📅 Fecha y hora: *{incoming_msg}*\n\n"
+                "Te esperamos. Si deseas algo más, escribe *hola*."
             )
             guardar_mensaje(user_number, negocio, reply_text, es_bot=True, business_id=business_id)
             resp.message(reply_text)
             return str(resp)
 
         if texto_lower == "3":
-            establecer_estado(user_number, negocio, "esperando_fecha", business_id=business_id)
-            reply_text = (
-                "📅 ¡Perfecto! Vamos a agendar tu cita.\n\n"
-                "Días disponibles: *Lunes a Sábado* (próximos días: Hoy, Mañana, Miércoles, Jueves, Viernes, Sábado).\n"
-                "Por favor escribe el *día y la hora* en que deseas venir (ejemplo: _Mañana a las 3:00 PM_):"
-            )
+            establecer_estado(user_number, negocio, "esperando_servicio", business_id=business_id)
+            reply_text, _ = _menu_servicios_agendar(nombre_negocio, tipo_negocio)
             guardar_mensaje(user_number, negocio, reply_text, es_bot=True, business_id=business_id)
             resp.message(reply_text)
             return str(resp)
@@ -242,6 +336,9 @@ def webhook():
             reply_text = respuesta_db
         else:
             saludo_db = obtener_respuesta(negocio, "hola", business_id=business_id)
+            if not saludo_db:
+                _cargar_plantillas_iniciales(f"{nombre_negocio} {tipo_negocio}", negocio, business_id)
+                saludo_db = obtener_respuesta(negocio, "hola", business_id=business_id)
             reply_text = saludo_db if saludo_db else "👋 Hola, el bot está activo. Escribe *hola* para ver las opciones."
 
         try:
@@ -454,7 +551,7 @@ def ver_citas():
 
     citas = listar_citas(session["business_id"])
     rows = "".join(
-        f"<div class='card'><b>Cliente:</b> {c[1]} | <b>Fecha solicitada:</b> {c[2]} | <b>Estado:</b> {c[3]}</div>"
+        f"<div class='card'><b>Cliente:</b> {c[1]} | <b>Servicio y fecha:</b> {c[2]} | <b>Estado:</b> {c[3]}</div>"
         for c in citas
     )
     return render_template_string(BASE_STYLE + f"""
