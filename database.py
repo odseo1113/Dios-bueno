@@ -30,6 +30,24 @@ def init_db():
                 creado TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
+        # Asegurar columnas si la tabla 'businesses' ya existía de una versión anterior
+        cursor.execute("""
+            ALTER TABLE businesses
+            ADD COLUMN IF NOT EXISTS nombre TEXT
+        """)
+        cursor.execute("""
+            ALTER TABLE businesses
+            ADD COLUMN IF NOT EXISTS whatsapp_number TEXT
+        """)
+        cursor.execute("""
+            ALTER TABLE businesses
+            ADD COLUMN IF NOT EXISTS creado TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        """)
+        cursor.execute("""
+            UPDATE businesses
+            SET nombre = COALESCE(NULLIF(nombre, ''), 'Negocio ' || id)
+            WHERE nombre IS NULL OR nombre = ''
+        """)
 
         # 2. Tabla de números Twilio
         cursor.execute("""
@@ -172,7 +190,6 @@ def obtener_numero_disponible():
             conn.commit()
             return numero
 
-        # Si no hay números libres, reutiliza el número base para no bloquear el registro SaaS
         cursor.execute("SELECT numero FROM numeros_twilio ORDER BY id ASC LIMIT 1")
         fallback = cursor.fetchone()
         numero_base = normalizar_numero(fallback[0]) if fallback else "573229252177"
@@ -197,6 +214,12 @@ def crear_negocio(nombre, whatsapp_number):
     conn = conectar()
     cursor = conn.cursor()
     try:
+        cursor.execute("""
+            ALTER TABLE businesses ADD COLUMN IF NOT EXISTS nombre TEXT
+        """)
+        cursor.execute("""
+            ALTER TABLE businesses ADD COLUMN IF NOT EXISTS whatsapp_number TEXT
+        """)
         cursor.execute("""
             INSERT INTO businesses (nombre, whatsapp_number)
             VALUES (%s, %s)
