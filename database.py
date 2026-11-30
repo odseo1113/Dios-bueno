@@ -127,6 +127,7 @@ def init_db():
                 UNIQUE (tipo, palabra, business_id)
             )
         """)
+        cursor.execute("ALTER TABLE respuestas ADD COLUMN IF NOT EXISTS business_id INTEGER")
 
         # 5. Tabla de clientes
         cursor.execute("""
@@ -140,6 +141,10 @@ def init_db():
                 UNIQUE (numero, business_id)
             )
         """)
+        cursor.execute("ALTER TABLE clientes ADD COLUMN IF NOT EXISTS nombre TEXT")
+        cursor.execute("ALTER TABLE clientes ADD COLUMN IF NOT EXISTS negocio TEXT")
+        cursor.execute("ALTER TABLE clientes ADD COLUMN IF NOT EXISTS business_id INTEGER")
+        cursor.execute("ALTER TABLE clientes ADD COLUMN IF NOT EXISTS ultimo_mensaje TIMESTAMP DEFAULT CURRENT_TIMESTAMP")
         cursor.execute("ALTER TABLE clientes DROP CONSTRAINT IF EXISTS clientes_numero_key")
 
         # 6. Tabla de mensajes (historial)
@@ -154,6 +159,8 @@ def init_db():
                 fecha TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
+        cursor.execute("ALTER TABLE mensajes ADD COLUMN IF NOT EXISTS negocio TEXT")
+        cursor.execute("ALTER TABLE mensajes ADD COLUMN IF NOT EXISTS business_id INTEGER")
 
         # 7. Tabla de estados de conversación (flujo de citas)
         cursor.execute("""
@@ -167,6 +174,8 @@ def init_db():
                 UNIQUE (cliente, business_id)
             )
         """)
+        cursor.execute("ALTER TABLE estados ADD COLUMN IF NOT EXISTS negocio TEXT")
+        cursor.execute("ALTER TABLE estados ADD COLUMN IF NOT EXISTS business_id INTEGER")
 
         # 8. Tabla de citas
         cursor.execute("""
@@ -180,6 +189,8 @@ def init_db():
                 creado TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
+        cursor.execute("ALTER TABLE citas ADD COLUMN IF NOT EXISTS negocio TEXT")
+        cursor.execute("ALTER TABLE citas ADD COLUMN IF NOT EXISTS business_id INTEGER")
 
         cols = _obtener_columnas_tabla(cursor, "businesses")
         campos_base = ["id"]
@@ -486,9 +497,13 @@ def registrar_cliente(numero, negocio, business_id=1, nombre=None):
     conn = conectar()
     cursor = conn.cursor()
     try:
+        cursor.execute("ALTER TABLE clientes ADD COLUMN IF NOT EXISTS negocio TEXT")
+        cursor.execute("ALTER TABLE clientes ADD COLUMN IF NOT EXISTS business_id INTEGER")
+        cursor.execute("ALTER TABLE clientes ADD COLUMN IF NOT EXISTS ultimo_mensaje TIMESTAMP DEFAULT CURRENT_TIMESTAMP")
+
         cursor.execute("""
             SELECT id FROM clientes
-            WHERE numero = %s AND business_id = %s
+            WHERE numero = %s AND COALESCE(business_id, 1) = %s
             LIMIT 1
         """, (numero, business_id))
         row = cursor.fetchone()
@@ -497,9 +512,10 @@ def registrar_cliente(numero, negocio, business_id=1, nombre=None):
                 UPDATE clientes
                 SET ultimo_mensaje = CURRENT_TIMESTAMP,
                     negocio = COALESCE(%s, negocio),
+                    business_id = COALESCE(business_id, %s),
                     nombre = COALESCE(%s, nombre)
                 WHERE id = %s
-            """, (negocio, nombre, row[0]))
+            """, (negocio, business_id, nombre, row[0]))
         else:
             cursor.execute("""
                 INSERT INTO clientes (numero, nombre, negocio, business_id, ultimo_mensaje)
@@ -518,11 +534,16 @@ def obtener_negocio_por_cliente(numero_cliente):
     conn = conectar()
     cursor = conn.cursor()
     try:
-        cursor.execute("""
-            SELECT business_id, negocio
+        cols = _obtener_columnas_tabla(cursor, "clientes")
+        col_biz = "business_id" if "business_id" in cols else "1"
+        col_neg = "negocio" if "negocio" in cols else "NULL"
+        col_ord = "ultimo_mensaje" if "ultimo_mensaje" in cols else "id"
+
+        cursor.execute(f"""
+            SELECT {col_biz}, {col_neg}
             FROM clientes
             WHERE numero = %s
-            ORDER BY ultimo_mensaje DESC
+            ORDER BY {col_ord} DESC
             LIMIT 1
         """, (numero_cliente,))
         return cursor.fetchone()
@@ -534,11 +555,15 @@ def listar_clientes(business_id):
     conn = conectar()
     cursor = conn.cursor()
     try:
-        cursor.execute("""
-            SELECT id, numero, nombre, ultimo_mensaje
+        cols = _obtener_columnas_tabla(cursor, "clientes")
+        col_nom = "nombre" if "nombre" in cols else "NULL"
+        col_ult = "ultimo_mensaje" if "ultimo_mensaje" in cols else "CURRENT_TIMESTAMP"
+
+        cursor.execute(f"""
+            SELECT id, numero, {col_nom}, {col_ult}
             FROM clientes
             WHERE business_id = %s
-            ORDER BY ultimo_mensaje DESC
+            ORDER BY id DESC
         """, (business_id,))
         return cursor.fetchall()
     finally:
