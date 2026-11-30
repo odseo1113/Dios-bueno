@@ -172,14 +172,14 @@ def webhook():
         texto_lower = incoming_msg.lower()
 
         if texto_lower.startswith("cambiar "):
-            filtro = texto_lower.replace("cambiar ", "").strip()
+            filtro = texto_lower.replace("cambiar ", "", 1).strip()
             conn = conectar()
             cursor = conn.cursor()
             try:
                 cursor.execute("""
-                    SELECT id, COALESCE(NULLIF(name, ''), nombre), whatsapp_number
+                    SELECT id, COALESCE(NULLIF(name, ''), nombre, 'Negocio ' || id), whatsapp_number
                     FROM businesses
-                    WHERE LOWER(COALESCE(NULLIF(name, ''), nombre)) LIKE %s
+                    WHERE LOWER(COALESCE(NULLIF(name, ''), nombre, '')) LIKE %s
                     ORDER BY id DESC LIMIT 1
                 """, (f"%{filtro}%",))
                 encontrado = cursor.fetchone()
@@ -191,6 +191,13 @@ def webhook():
                     guardar_mensaje(user_number, nuevo_num or negocio, reply_text, es_bot=True, business_id=nuevo_id)
                     resp.message(reply_text)
                     return str(resp)
+                else:
+                    reply_text = f"⚠️ No encontré ningún negocio con '{filtro}'. Escribe *hola* para continuar."
+                    resp.message(reply_text)
+                    return str(resp)
+            except Exception:
+                conn.rollback()
+                raise
             finally:
                 conn.close()
 
@@ -235,7 +242,7 @@ def webhook():
 
     except Exception as e:
         print(f"❌ Error en webhook: {e}")
-        resp.message("⚠️ Ocurrió un inconveniente temporal. Por favor escribe *hola* nuevamente.")
+        resp.message(f"⚠️ Detalle técnico: {e}\nEscribe *hola* nuevamente.")
         return str(resp)
 
 
