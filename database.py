@@ -17,6 +17,15 @@ def normalizar_numero(numero):
     return "".join(c for c in limpio if c.isdigit())
 
 
+def _obtener_columnas_tabla(cursor, tabla):
+    cursor.execute("""
+        SELECT column_name
+        FROM information_schema.columns
+        WHERE table_schema = 'public' AND table_name = %s
+    """, (tabla,))
+    return {row[0] for row in cursor.fetchall()}
+
+
 def init_db():
     conn = conectar()
     cursor = conn.cursor()
@@ -25,12 +34,16 @@ def init_db():
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS businesses (
                 id SERIAL PRIMARY KEY,
-                nombre TEXT NOT NULL,
+                name TEXT NOT NULL,
+                nombre TEXT,
                 whatsapp_number TEXT,
                 creado TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
-        # Asegurar columnas si la tabla 'businesses' ya existía de una versión anterior
+        cursor.execute("""
+            ALTER TABLE businesses
+            ADD COLUMN IF NOT EXISTS name TEXT
+        """)
         cursor.execute("""
             ALTER TABLE businesses
             ADD COLUMN IF NOT EXISTS nombre TEXT
@@ -45,8 +58,8 @@ def init_db():
         """)
         cursor.execute("""
             UPDATE businesses
-            SET nombre = COALESCE(NULLIF(nombre, ''), 'Negocio ' || id)
-            WHERE nombre IS NULL OR nombre = ''
+            SET name = COALESCE(NULLIF(name, ''), NULLIF(nombre, ''), 'Negocio ' || id)
+            WHERE name IS NULL OR name = ''
         """)
 
         # 2. Tabla de números Twilio
@@ -138,12 +151,26 @@ def init_db():
             )
         """)
 
-        # Asegurar negocio por defecto (id = 1) y número base
-        cursor.execute("""
-            INSERT INTO businesses (id, nombre, whatsapp_number)
-            VALUES (1, 'Negocio Principal', '573229252177')
-            ON CONFLICT (id) DO NOTHING
-        """)
+        cols = _obtener_columnas_tabla(cursor, "businesses")
+        if "name" in cols and "nombre" in cols:
+            cursor.execute("""
+                INSERT INTO businesses (id, name, nombre, whatsapp_number)
+                VALUES (1, 'Negocio Principal', 'Negocio Principal', '573229252177')
+                ON CONFLICT (id) DO NOTHING
+            """)
+        elif "name" in cols:
+            cursor.execute("""
+                INSERT INTO businesses (id, name, whatsapp_number)
+                VALUES (1, 'Negocio Principal', '573229252177')
+                ON CONFLICT (id) DO NOTHING
+            """)
+        else:
+            cursor.execute("""
+                INSERT INTO businesses (id, nombre, whatsapp_number)
+                VALUES (1, 'Negocio Principal', '573229252177')
+                ON CONFLICT (id) DO NOTHING
+            """)
+
         cursor.execute("""
             SELECT setval(
                 pg_get_serial_sequence('businesses', 'id'),
@@ -214,17 +241,32 @@ def crear_negocio(nombre, whatsapp_number):
     conn = conectar()
     cursor = conn.cursor()
     try:
-        cursor.execute("""
-            ALTER TABLE businesses ADD COLUMN IF NOT EXISTS nombre TEXT
-        """)
-        cursor.execute("""
-            ALTER TABLE businesses ADD COLUMN IF NOT EXISTS whatsapp_number TEXT
-        """)
-        cursor.execute("""
-            INSERT INTO businesses (nombre, whatsapp_number)
-            VALUES (%s, %s)
+        cols = _obtener_columnas_tabla(cursor, "businesses")
+        campos = []
+        valores = []
+
+        if "name" in cols:
+            campos.append("name")
+            valores.append(nombre)
+        if "nombre" in cols:
+            campos.append("nombre")
+            valores.append(nombre)
+        if "whatsapp_number" in cols:
+            campos.append("whatsapp_number")
+            valores.append(whatsapp_number)
+
+        if not campos:
+            campos = ["name", "whatsapp_number"]
+            valores = [nombre, whatsapp_number]
+
+        placeholders = ", ".join(["%s"] * len(campos))
+        columnas_sql = ", ".join(campos)
+
+        cursor.execute(f"""
+            INSERT INTO businesses ({columnas_sql})
+            VALUES ({placeholders})
             RETURNING id
-        """, (nombre, whatsapp_number))
+        """, valores)
         biz_id = cursor.fetchone()[0]
         conn.commit()
         return biz_id
