@@ -17,6 +17,13 @@ def normalizar_numero(numero):
     return "".join(c for c in limpio if c.isdigit())
 
 
+def _inferir_tipo_negocio(nombre):
+    texto = (nombre or "").lower()
+    if any(p in texto for p in ["canina", "perro", "mascota", "dog", "pet"]):
+        return "canina"
+    return "salon"
+
+
 def _obtener_columnas_tabla(cursor, tabla):
     cursor.execute("""
         SELECT column_name
@@ -36,6 +43,7 @@ def init_db():
                 id SERIAL PRIMARY KEY,
                 name TEXT NOT NULL,
                 nombre TEXT,
+                tipo TEXT,
                 whatsapp_number TEXT,
                 creado TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
@@ -50,6 +58,10 @@ def init_db():
         """)
         cursor.execute("""
             ALTER TABLE businesses
+            ADD COLUMN IF NOT EXISTS tipo TEXT
+        """)
+        cursor.execute("""
+            ALTER TABLE businesses
             ADD COLUMN IF NOT EXISTS whatsapp_number TEXT
         """)
         cursor.execute("""
@@ -60,6 +72,11 @@ def init_db():
             UPDATE businesses
             SET name = COALESCE(NULLIF(name, ''), NULLIF(nombre, ''), 'Negocio ' || id)
             WHERE name IS NULL OR name = ''
+        """)
+        cursor.execute("""
+            UPDATE businesses
+            SET tipo = COALESCE(NULLIF(tipo, ''), 'general')
+            WHERE tipo IS NULL OR tipo = ''
         """)
 
         # 2. Tabla de números Twilio
@@ -152,24 +169,28 @@ def init_db():
         """)
 
         cols = _obtener_columnas_tabla(cursor, "businesses")
-        if "name" in cols and "nombre" in cols:
-            cursor.execute("""
-                INSERT INTO businesses (id, name, nombre, whatsapp_number)
-                VALUES (1, 'Negocio Principal', 'Negocio Principal', '573229252177')
-                ON CONFLICT (id) DO NOTHING
-            """)
-        elif "name" in cols:
-            cursor.execute("""
-                INSERT INTO businesses (id, name, whatsapp_number)
-                VALUES (1, 'Negocio Principal', '573229252177')
-                ON CONFLICT (id) DO NOTHING
-            """)
-        else:
-            cursor.execute("""
-                INSERT INTO businesses (id, nombre, whatsapp_number)
-                VALUES (1, 'Negocio Principal', '573229252177')
-                ON CONFLICT (id) DO NOTHING
-            """)
+        campos_base = ["id"]
+        valores_base = [1]
+
+        if "name" in cols:
+            campos_base.append("name")
+            valores_base.append("Negocio Principal")
+        if "nombre" in cols:
+            campos_base.append("nombre")
+            valores_base.append("Negocio Principal")
+        if "tipo" in cols:
+            campos_base.append("tipo")
+            valores_base.append("general")
+        if "whatsapp_number" in cols:
+            campos_base.append("whatsapp_number")
+            valores_base.append("573229252177")
+
+        placeholders_base = ", ".join(["%s"] * len(campos_base))
+        cursor.execute(f"""
+            INSERT INTO businesses ({", ".join(campos_base)})
+            VALUES ({placeholders_base})
+            ON CONFLICT (id) DO NOTHING
+        """, valores_base)
 
         cursor.execute("""
             SELECT setval(
@@ -238,6 +259,7 @@ def obtener_numero_disponible():
 
 def crear_negocio(nombre, whatsapp_number):
     whatsapp_number = normalizar_numero(whatsapp_number)
+    tipo_inferido = _inferir_tipo_negocio(nombre)
     conn = conectar()
     cursor = conn.cursor()
     try:
@@ -251,13 +273,16 @@ def crear_negocio(nombre, whatsapp_number):
         if "nombre" in cols:
             campos.append("nombre")
             valores.append(nombre)
+        if "tipo" in cols:
+            campos.append("tipo")
+            valores.append(tipo_inferido)
         if "whatsapp_number" in cols:
             campos.append("whatsapp_number")
             valores.append(whatsapp_number)
 
         if not campos:
-            campos = ["name", "whatsapp_number"]
-            valores = [nombre, whatsapp_number]
+            campos = ["name", "tipo", "whatsapp_number"]
+            valores = [nombre, tipo_inferido, whatsapp_number]
 
         placeholders = ", ".join(["%s"] * len(campos))
         columnas_sql = ", ".join(campos)
