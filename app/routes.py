@@ -31,12 +31,10 @@ def _resolver_business_id(numero_destino, numero_cliente):
     numero_destino = normalizar_numero(numero_destino)
     numero_cliente = normalizar_numero(numero_cliente)
 
-    # 1. Si el cliente ya interactuó con un negocio específico (útil cuando se comparte Sandbox)
     previo = obtener_negocio_por_cliente(numero_cliente)
     if previo and previo[0]:
         return previo[0], previo[1] or numero_destino
 
-    # 2. Buscar por número de negocio en la tabla businesses
     conn = conectar()
     cursor = conn.cursor()
     try:
@@ -50,7 +48,6 @@ def _resolver_business_id(numero_destino, numero_cliente):
             if row:
                 return row[0], row[1]
 
-        # 3. Respaldo al último negocio creado o al negocio 1
         cursor.execute("SELECT id, whatsapp_number FROM businesses ORDER BY id DESC LIMIT 1")
         ultimo = cursor.fetchone()
         if ultimo:
@@ -174,7 +171,6 @@ def webhook():
 
         texto_lower = incoming_msg.lower()
 
-        # Permitir cambiar de negocio en modo demo escribiendo "cambiar canina" o "cambiar salon"
         if texto_lower.startswith("cambiar "):
             filtro = texto_lower.replace("cambiar ", "").strip()
             conn = conectar()
@@ -203,7 +199,6 @@ def webhook():
             limpiar_estado(user_number, business_id=business_id)
             estado_actual = None
 
-        # Flujo de agendamiento de citas
         if estado_actual == "esperando_fecha":
             guardar_cita(user_number, negocio, incoming_msg, business_id=business_id)
             limpiar_estado(user_number, business_id=business_id)
@@ -225,7 +220,6 @@ def webhook():
             resp.message(reply_text)
             return str(resp)
 
-        # Buscar plantilla en base de datos
         respuesta_db = obtener_respuesta(negocio, texto_lower, business_id=business_id)
 
         if respuesta_db:
@@ -243,8 +237,6 @@ def webhook():
         resp.message("⚠️ Ocurrió un inconveniente temporal. Por favor escribe *hola* nuevamente.")
         return str(resp)
 
-
-# ================= PANEL WEB =================
 
 BASE_STYLE = """
 <style>
