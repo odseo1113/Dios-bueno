@@ -31,9 +31,12 @@ def _resolver_business_id(numero_destino, numero_cliente):
     numero_destino = normalizar_numero(numero_destino)
     numero_cliente = normalizar_numero(numero_cliente)
 
-    previo = obtener_negocio_por_cliente(numero_cliente)
-    if previo and previo[0]:
-        return previo[0], previo[1] or numero_destino
+    try:
+        previo = obtener_negocio_por_cliente(numero_cliente)
+        if previo and previo[0]:
+            return previo[0], previo[1] or numero_destino or NUMERO_NEGOCIO_DEFAULT
+    except Exception as e:
+        print(f"⚠️ Aviso resolviendo cliente previo: {e}")
 
     conn = conectar()
     cursor = conn.cursor()
@@ -166,8 +169,11 @@ def webhook():
 
         business_id, negocio = _resolver_business_id(to_number, user_number)
 
-        registrar_cliente(user_number, negocio, business_id=business_id)
-        guardar_mensaje(user_number, negocio, incoming_msg, es_bot=False, business_id=business_id)
+        try:
+            registrar_cliente(user_number, negocio, business_id=business_id)
+            guardar_mensaje(user_number, negocio, incoming_msg, es_bot=False, business_id=business_id)
+        except Exception as e_log:
+            print(f"⚠️ Aviso registrando mensaje entrante: {e_log}")
 
         texto_lower = incoming_msg.lower()
 
@@ -236,7 +242,11 @@ def webhook():
             saludo_db = obtener_respuesta(negocio, "hola", business_id=business_id)
             reply_text = saludo_db if saludo_db else "👋 Hola, el bot está activo. Escribe *hola* para ver las opciones."
 
-        guardar_mensaje(user_number, negocio, reply_text, es_bot=True, business_id=business_id)
+        try:
+            guardar_mensaje(user_number, negocio, reply_text, es_bot=True, business_id=business_id)
+        except Exception as e_bot:
+            print(f"⚠️ Aviso guardando respuesta bot: {e_bot}")
+
         resp.message(reply_text)
         return str(resp)
 
