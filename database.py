@@ -33,24 +33,6 @@ def _obtener_columnas_tabla(cursor, tabla):
     return {row[0] for row in cursor.fetchall()}
 
 
-def _col_usuario(cols):
-    if "username" in cols:
-        return "username"
-    if "nombre_usuario" in cols:
-        return "nombre_usuario"
-    return "username"
-
-
-def _col_clave(cols):
-    if "password" in cols:
-        return "password"
-    if "contraseña" in cols:
-        return "contraseña"
-    if "contrasena" in cols:
-        return "contrasena"
-    return "password"
-
-
 def init_db():
     conn = conectar()
     cursor = conn.cursor()
@@ -71,6 +53,9 @@ def init_db():
         cursor.execute("ALTER TABLE businesses ADD COLUMN IF NOT EXISTS tipo TEXT")
         cursor.execute("ALTER TABLE businesses ADD COLUMN IF NOT EXISTS whatsapp_number TEXT")
         cursor.execute("ALTER TABLE businesses ADD COLUMN IF NOT EXISTS creado TIMESTAMP DEFAULT CURRENT_TIMESTAMP")
+        cursor.execute("""
+            ALTER TABLE businesses DROP CONSTRAINT IF EXISTS businesses_whatsapp_number_key
+        """)
         cursor.execute("""
             UPDATE businesses
             SET name = COALESCE(NULLIF(name, ''), NULLIF(nombre, ''), 'Negocio ' || id)
@@ -267,6 +252,11 @@ def crear_negocio(nombre, whatsapp_number):
     conn = conectar()
     cursor = conn.cursor()
     try:
+        cursor.execute("""
+            ALTER TABLE businesses DROP CONSTRAINT IF EXISTS businesses_whatsapp_number_key
+        """)
+        conn.commit()
+
         cols = _obtener_columnas_tabla(cursor, "businesses")
         campos = []
         valores = []
@@ -317,8 +307,8 @@ def crear_cuenta(username, password, numero_twilio, numero_cliente=None, busines
     cursor = conn.cursor()
     try:
         cols = _obtener_columnas_tabla(cursor, "cuentas")
-        col_u = _col_usuario(cols)
-        col_p = _col_clave(cols)
+        col_u = "username" if "username" in cols else ("nombre_usuario" if "nombre_usuario" in cols else "username")
+        col_p = "password" if "password" in cols else ("contraseña" if "contraseña" in cols else ("contrasena" if "contrasena" in cols else "password"))
 
         campos = [col_u, col_p]
         valores = [username, password]
@@ -366,8 +356,8 @@ def validar_login(username, password):
     cursor = conn.cursor()
     try:
         cols = _obtener_columnas_tabla(cursor, "cuentas")
-        col_u = _col_usuario(cols)
-        col_p = _col_clave(cols)
+        col_u = "username" if "username" in cols else ("nombre_usuario" if "nombre_usuario" in cols else "username")
+        col_p = "password" if "password" in cols else ("contraseña" if "contraseña" in cols else ("contrasena" if "contrasena" in cols else "password"))
         col_num = "numero_twilio" if "numero_twilio" in cols else ("numero_cliente" if "numero_cliente" in cols else f"'{username}'")
         col_biz = "business_id" if "business_id" in cols else "1"
 
