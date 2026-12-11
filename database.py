@@ -6,7 +6,7 @@ DATABASE_URL = os.getenv("DATABASE_URL")
 
 def conectar():
     if not DATABASE_URL:
-        raise ValueError("❌ DATABASE_URL no está configurada en las variables de entorno.")
+        raise ValueError("DATABASE_URL no configurada.")
     return psycopg2.connect(DATABASE_URL)
 
 
@@ -34,39 +34,17 @@ def _obtener_columnas_tabla(cursor, tabla):
 
 
 def _col_usuario(cols):
-    if "username" in cols:
-        return "username"
-    if "nombre_usuario" in cols:
-        return "nombre_usuario"
+    for c in ("username", "nombre_usuario"):
+        if c in cols:
+            return c
     return "username"
 
 
 def _col_clave(cols):
-    if "password" in cols:
-        return "password"
-    if "contraseña" in cols:
-        return "contraseña"
-    if "contrasena" in cols:
-        return "contrasena"
+    for c in ("password", "contraseña", "contrasena"):
+        if c in cols:
+            return c
     return "password"
-
-
-def _columnas_contacto_presentes(cols):
-    candidatos = ["cliente", "numero", "telefono", "usuario", "from_number"]
-    presentes = [c for c in candidatos if c in cols]
-    return presentes if presentes else ["cliente"]
-
-
-def _condicion_contacto(cols, cliente, params):
-    presentes = [c for c in ["cliente", "numero", "telefono", "usuario", "from_number"] if c in cols]
-    if not presentes:
-        params.append(cliente)
-        return "cliente = %s"
-    partes = []
-    for c in presentes:
-        partes.append(f"{c} = %s")
-        params.append(cliente)
-    return "(" + " OR ".join(partes) + ")"
 
 
 def _asegurar_id_serial(cursor, tabla):
@@ -74,22 +52,15 @@ def _asegurar_id_serial(cursor, tabla):
     if "id" not in cols:
         cursor.execute(f"ALTER TABLE {tabla} ADD COLUMN id SERIAL PRIMARY KEY")
         return
-    cursor.execute("""
-        SELECT pg_get_serial_sequence(%s, 'id')
-    """, (tabla,))
+    cursor.execute("SELECT pg_get_serial_sequence(%s, 'id')", (tabla,))
     seq = cursor.fetchone()[0]
     if not seq:
         cursor.execute(f"CREATE SEQUENCE IF NOT EXISTS {tabla}_id_seq")
         cursor.execute(f"""
-            SELECT setval(
-                '{tabla}_id_seq',
-                COALESCE((SELECT MAX(id) FROM {tabla}), 1),
-                true
-            )
+            SELECT setval('{tabla}_id_seq', COALESCE((SELECT MAX(id) FROM {tabla}), 1), true)
         """)
         cursor.execute(f"""
-            ALTER TABLE {tabla}
-            ALTER COLUMN id SET DEFAULT nextval('{tabla}_id_seq')
+            ALTER TABLE {tabla} ALTER COLUMN id SET DEFAULT nextval('{tabla}_id_seq')
         """)
         cursor.execute(f"ALTER SEQUENCE {tabla}_id_seq OWNED BY {tabla}.id")
 
@@ -98,7 +69,6 @@ def init_db():
     conn = conectar()
     cursor = conn.cursor()
     try:
-        # 1. Tabla de negocios (SaaS core)
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS businesses (
                 id SERIAL PRIMARY KEY,
@@ -109,11 +79,14 @@ def init_db():
                 creado TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
-        cursor.execute("ALTER TABLE businesses ADD COLUMN IF NOT EXISTS name TEXT")
-        cursor.execute("ALTER TABLE businesses ADD COLUMN IF NOT EXISTS nombre TEXT")
-        cursor.execute("ALTER TABLE businesses ADD COLUMN IF NOT EXISTS tipo TEXT")
-        cursor.execute("ALTER TABLE businesses ADD COLUMN IF NOT EXISTS whatsapp_number TEXT")
-        cursor.execute("ALTER TABLE businesses ADD COLUMN IF NOT EXISTS creado TIMESTAMP DEFAULT CURRENT_TIMESTAMP")
+        for col, ddl in [
+            ("name", "TEXT"),
+            ("nombre", "TEXT"),
+            ("tipo", "TEXT"),
+            ("whatsapp_number", "TEXT"),
+            ("creado", "TIMESTAMP DEFAULT CURRENT_TIMESTAMP"),
+        ]:
+            cursor.execute(f"ALTER TABLE businesses ADD COLUMN IF NOT EXISTS {col} {ddl}")
         cursor.execute("ALTER TABLE businesses DROP CONSTRAINT IF EXISTS businesses_whatsapp_number_key")
         _asegurar_id_serial(cursor, "businesses")
         cursor.execute("""
@@ -127,7 +100,6 @@ def init_db():
             WHERE tipo IS NULL OR tipo = ''
         """)
 
-        # 2. Tabla de números Twilio
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS numeros_twilio (
                 id SERIAL PRIMARY KEY,
@@ -137,7 +109,6 @@ def init_db():
         """)
         _asegurar_id_serial(cursor, "numeros_twilio")
 
-        # 3. Tabla de cuentas (usuarios del panel)
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS cuentas (
                 id SERIAL PRIMARY KEY,
@@ -149,10 +120,13 @@ def init_db():
                 creado TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
-        cursor.execute("ALTER TABLE cuentas ADD COLUMN IF NOT EXISTS numero_twilio TEXT")
-        cursor.execute("ALTER TABLE cuentas ADD COLUMN IF NOT EXISTS numero_cliente TEXT")
-        cursor.execute("ALTER TABLE cuentas ADD COLUMN IF NOT EXISTS business_id INTEGER")
-        cursor.execute("ALTER TABLE cuentas ADD COLUMN IF NOT EXISTS creado TIMESTAMP DEFAULT CURRENT_TIMESTAMP")
+        for col, ddl in [
+            ("numero_twilio", "TEXT"),
+            ("numero_cliente", "TEXT"),
+            ("business_id", "INTEGER"),
+            ("creado", "TIMESTAMP DEFAULT CURRENT_TIMESTAMP"),
+        ]:
+            cursor.execute(f"ALTER TABLE cuentas ADD COLUMN IF NOT EXISTS {col} {ddl}")
         _asegurar_id_serial(cursor, "cuentas")
 
         cols_cuentas = _obtener_columnas_tabla(cursor, "cuentas")
@@ -163,7 +137,6 @@ def init_db():
                 ON cuentas ({col_u})
             """)
 
-        # 4. Tabla de respuestas (plantillas)
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS respuestas (
                 id SERIAL PRIMARY KEY,
@@ -177,7 +150,6 @@ def init_db():
         cursor.execute("ALTER TABLE respuestas ADD COLUMN IF NOT EXISTS business_id INTEGER")
         _asegurar_id_serial(cursor, "respuestas")
 
-        # 5. Tabla de clientes
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS clientes (
                 id SERIAL PRIMARY KEY,
@@ -189,14 +161,16 @@ def init_db():
                 UNIQUE (numero, business_id)
             )
         """)
-        cursor.execute("ALTER TABLE clientes ADD COLUMN IF NOT EXISTS nombre TEXT")
-        cursor.execute("ALTER TABLE clientes ADD COLUMN IF NOT EXISTS negocio TEXT")
-        cursor.execute("ALTER TABLE clientes ADD COLUMN IF NOT EXISTS business_id INTEGER")
-        cursor.execute("ALTER TABLE clientes ADD COLUMN IF NOT EXISTS ultimo_mensaje TIMESTAMP DEFAULT CURRENT_TIMESTAMP")
+        for col, ddl in [
+            ("nombre", "TEXT"),
+            ("negocio", "TEXT"),
+            ("business_id", "INTEGER"),
+            ("ultimo_mensaje", "TIMESTAMP DEFAULT CURRENT_TIMESTAMP"),
+        ]:
+            cursor.execute(f"ALTER TABLE clientes ADD COLUMN IF NOT EXISTS {col} {ddl}")
         cursor.execute("ALTER TABLE clientes DROP CONSTRAINT IF EXISTS clientes_numero_key")
         _asegurar_id_serial(cursor, "clientes")
 
-        # 6. Tabla de mensajes (historial)
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS mensajes (
                 id SERIAL PRIMARY KEY,
@@ -208,13 +182,15 @@ def init_db():
                 fecha TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
-        cursor.execute("ALTER TABLE mensajes ADD COLUMN IF NOT EXISTS cliente TEXT")
-        cursor.execute("ALTER TABLE mensajes ADD COLUMN IF NOT EXISTS negocio TEXT")
-        cursor.execute("ALTER TABLE mensajes ADD COLUMN IF NOT EXISTS business_id INTEGER")
-        cursor.execute("ALTER TABLE mensajes ADD COLUMN IF NOT EXISTS fecha TIMESTAMP DEFAULT CURRENT_TIMESTAMP")
+        for col, ddl in [
+            ("cliente", "TEXT"),
+            ("negocio", "TEXT"),
+            ("business_id", "INTEGER"),
+            ("fecha", "TIMESTAMP DEFAULT CURRENT_TIMESTAMP"),
+        ]:
+            cursor.execute(f"ALTER TABLE mensajes ADD COLUMN IF NOT EXISTS {col} {ddl}")
         _asegurar_id_serial(cursor, "mensajes")
 
-        # 7. Tabla de estados de conversación (flujo de citas)
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS estados (
                 id SERIAL PRIMARY KEY,
@@ -226,13 +202,15 @@ def init_db():
                 UNIQUE (cliente, business_id)
             )
         """)
-        cursor.execute("ALTER TABLE estados ADD COLUMN IF NOT EXISTS cliente TEXT")
-        cursor.execute("ALTER TABLE estados ADD COLUMN IF NOT EXISTS negocio TEXT")
-        cursor.execute("ALTER TABLE estados ADD COLUMN IF NOT EXISTS business_id INTEGER")
-        cursor.execute("ALTER TABLE estados ADD COLUMN IF NOT EXISTS actualizado TIMESTAMP DEFAULT CURRENT_TIMESTAMP")
+        for col, ddl in [
+            ("cliente", "TEXT"),
+            ("negocio", "TEXT"),
+            ("business_id", "INTEGER"),
+            ("actualizado", "TIMESTAMP DEFAULT CURRENT_TIMESTAMP"),
+        ]:
+            cursor.execute(f"ALTER TABLE estados ADD COLUMN IF NOT EXISTS {col} {ddl}")
         _asegurar_id_serial(cursor, "estados")
 
-        # 8. Tabla de citas (con servicio y precio para control de caja)
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS citas (
                 id SERIAL PRIMARY KEY,
@@ -246,16 +224,18 @@ def init_db():
                 creado TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
-        cursor.execute("ALTER TABLE citas ADD COLUMN IF NOT EXISTS cliente TEXT")
-        cursor.execute("ALTER TABLE citas ADD COLUMN IF NOT EXISTS negocio TEXT")
-        cursor.execute("ALTER TABLE citas ADD COLUMN IF NOT EXISTS servicio TEXT")
-        cursor.execute("ALTER TABLE citas ADD COLUMN IF NOT EXISTS precio NUMERIC(12, 2) DEFAULT 0")
-        cursor.execute("ALTER TABLE citas ADD COLUMN IF NOT EXISTS estado TEXT DEFAULT 'pendiente'")
-        cursor.execute("ALTER TABLE citas ADD COLUMN IF NOT EXISTS business_id INTEGER")
-        cursor.execute("ALTER TABLE citas ADD COLUMN IF NOT EXISTS creado TIMESTAMP DEFAULT CURRENT_TIMESTAMP")
+        for col, ddl in [
+            ("cliente", "TEXT"),
+            ("negocio", "TEXT"),
+            ("servicio", "TEXT"),
+            ("precio", "NUMERIC(12, 2) DEFAULT 0"),
+            ("estado", "TEXT DEFAULT 'pendiente'"),
+            ("business_id", "INTEGER"),
+            ("creado", "TIMESTAMP DEFAULT CURRENT_TIMESTAMP"),
+        ]:
+            cursor.execute(f"ALTER TABLE citas ADD COLUMN IF NOT EXISTS {col} {ddl}")
         _asegurar_id_serial(cursor, "citas")
 
-        # 9. Tabla de servicios por negocio (catálogo dinámico con precios)
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS servicios (
                 id SERIAL PRIMARY KEY,
@@ -266,34 +246,33 @@ def init_db():
                 activo BOOLEAN DEFAULT TRUE
             )
         """)
-        cursor.execute("ALTER TABLE servicios ADD COLUMN IF NOT EXISTS business_id INTEGER")
-        cursor.execute("ALTER TABLE servicios ADD COLUMN IF NOT EXISTS nombre TEXT")
-        cursor.execute("ALTER TABLE servicios ADD COLUMN IF NOT EXISTS precio NUMERIC(12, 2) NOT NULL DEFAULT 0")
-        cursor.execute("ALTER TABLE servicios ADD COLUMN IF NOT EXISTS orden INTEGER DEFAULT 1")
-        cursor.execute("ALTER TABLE servicios ADD COLUMN IF NOT EXISTS activo BOOLEAN DEFAULT TRUE")
+        for col, ddl in [
+            ("business_id", "INTEGER"),
+            ("nombre", "TEXT"),
+            ("precio", "NUMERIC(12, 2) NOT NULL DEFAULT 0"),
+            ("orden", "INTEGER DEFAULT 1"),
+            ("activo", "BOOLEAN DEFAULT TRUE"),
+        ]:
+            cursor.execute(f"ALTER TABLE servicios ADD COLUMN IF NOT EXISTS {col} {ddl}")
         _asegurar_id_serial(cursor, "servicios")
 
         cols = _obtener_columnas_tabla(cursor, "businesses")
         campos_base = ["id"]
         valores_base = [1]
+        for c, v in [
+            ("name", "Negocio Principal"),
+            ("nombre", "Negocio Principal"),
+            ("tipo", "general"),
+            ("whatsapp_number", "573229252177"),
+        ]:
+            if c in cols:
+                campos_base.append(c)
+                valores_base.append(v)
 
-        if "name" in cols:
-            campos_base.append("name")
-            valores_base.append("Negocio Principal")
-        if "nombre" in cols:
-            campos_base.append("nombre")
-            valores_base.append("Negocio Principal")
-        if "tipo" in cols:
-            campos_base.append("tipo")
-            valores_base.append("general")
-        if "whatsapp_number" in cols:
-            campos_base.append("whatsapp_number")
-            valores_base.append("573229252177")
-
-        placeholders_base = ", ".join(["%s"] * len(campos_base))
+        ph = ", ".join(["%s"] * len(campos_base))
         cursor.execute(f"""
             INSERT INTO businesses ({", ".join(campos_base)})
-            VALUES ({placeholders_base})
+            VALUES ({ph})
             ON CONFLICT (id) DO NOTHING
         """, valores_base)
 
@@ -304,13 +283,11 @@ def init_db():
                 true
             )
         """)
-
         cursor.execute("""
             INSERT INTO numeros_twilio (numero, en_uso)
             VALUES ('573229252177', FALSE)
             ON CONFLICT (numero) DO NOTHING
         """)
-
         conn.commit()
         print("✅ Base de datos inicializada correctamente.")
     except Exception as e:
@@ -326,38 +303,27 @@ def obtener_numero_disponible():
     cursor = conn.cursor()
     try:
         cursor.execute("""
-            SELECT numero
-            FROM numeros_twilio
-            WHERE en_uso = FALSE
-            ORDER BY id ASC
-            LIMIT 1
+            SELECT numero FROM numeros_twilio
+            WHERE en_uso = FALSE ORDER BY id ASC LIMIT 1
         """)
-        resultado = cursor.fetchone()
-
-        if resultado:
-            numero = normalizar_numero(resultado[0])
-            cursor.execute("""
-                UPDATE numeros_twilio
-                SET en_uso = TRUE
-                WHERE numero = %s
-            """, (numero,))
+        res = cursor.fetchone()
+        if res:
+            numero = normalizar_numero(res[0])
+            cursor.execute("UPDATE numeros_twilio SET en_uso = TRUE WHERE numero = %s", (numero,))
             conn.commit()
             return numero
 
         cursor.execute("SELECT numero FROM numeros_twilio ORDER BY id ASC LIMIT 1")
-        fallback = cursor.fetchone()
-        numero_base = normalizar_numero(fallback[0]) if fallback else "573229252177"
-
+        fb = cursor.fetchone()
+        numero_base = normalizar_numero(fb[0]) if fb else "573229252177"
         cursor.execute("""
-            INSERT INTO numeros_twilio (numero, en_uso)
-            VALUES (%s, TRUE)
+            INSERT INTO numeros_twilio (numero, en_uso) VALUES (%s, TRUE)
             ON CONFLICT (numero) DO NOTHING
         """, (numero_base,))
         conn.commit()
         return numero_base
-    except Exception as e:
+    except Exception:
         conn.rollback()
-        print(f"⚠️ Aviso en obtener_numero_disponible: {e}")
         return "573229252177"
     finally:
         cursor.close()
@@ -372,35 +338,23 @@ def crear_negocio(nombre, whatsapp_number):
     try:
         cursor.execute("ALTER TABLE businesses DROP CONSTRAINT IF EXISTS businesses_whatsapp_number_key")
         conn.commit()
-
         cols = _obtener_columnas_tabla(cursor, "businesses")
-        campos = []
-        valores = []
-
-        if "name" in cols:
-            campos.append("name")
-            valores.append(nombre)
-        if "nombre" in cols:
-            campos.append("nombre")
-            valores.append(nombre)
-        if "tipo" in cols:
-            campos.append("tipo")
-            valores.append(tipo_inferido)
-        if "whatsapp_number" in cols:
-            campos.append("whatsapp_number")
-            valores.append(whatsapp_number)
-
+        campos, valores = [], []
+        for c, v in [
+            ("name", nombre),
+            ("nombre", nombre),
+            ("tipo", tipo_inferido),
+            ("whatsapp_number", whatsapp_number),
+        ]:
+            if c in cols:
+                campos.append(c)
+                valores.append(v)
         if not campos:
             campos = ["name", "tipo", "whatsapp_number"]
             valores = [nombre, tipo_inferido, whatsapp_number]
-
-        placeholders = ", ".join(["%s"] * len(campos))
-        columnas_sql = ", ".join(campos)
-
+        ph = ", ".join(["%s"] * len(campos))
         cursor.execute(f"""
-            INSERT INTO businesses ({columnas_sql})
-            VALUES ({placeholders})
-            RETURNING id
+            INSERT INTO businesses ({", ".join(campos)}) VALUES ({ph}) RETURNING id
         """, valores)
         biz_id = cursor.fetchone()[0]
         conn.commit()
@@ -416,21 +370,15 @@ def crear_negocio(nombre, whatsapp_number):
 def crear_cuenta(username, password, numero_twilio, numero_cliente=None, business_id=None):
     numero_twilio = normalizar_numero(numero_twilio)
     numero_cliente = normalizar_numero(numero_cliente) if numero_cliente else numero_twilio
-
     if business_id is None:
         business_id = crear_negocio(username, numero_twilio)
-
     conn = conectar()
     cursor = conn.cursor()
     try:
         cols = _obtener_columnas_tabla(cursor, "cuentas")
         col_u = _col_usuario(cols)
         col_p = _col_clave(cols)
-
-        datos = {
-            col_u: username,
-            col_p: password,
-        }
+        datos = {col_u: username, col_p: password}
         if "numero_twilio" in cols:
             datos["numero_twilio"] = numero_twilio
         if "numero_cliente" in cols:
@@ -442,23 +390,19 @@ def crear_cuenta(username, password, numero_twilio, numero_cliente=None, busines
             f"SELECT 1 FROM cuentas WHERE LOWER(TRIM({col_u})) = LOWER(TRIM(%s)) LIMIT 1",
             (username,)
         )
-        existente = cursor.fetchone()
-
-        if existente:
-            set_clauses = [f"{k} = %s" for k in datos.keys() if k != col_u]
-            valores_upd = [v for k, v in datos.items() if k != col_u] + [username.strip()]
+        if cursor.fetchone():
+            sets = [f"{k} = %s" for k in datos if k != col_u]
+            vals = [v for k, v in datos.items() if k != col_u] + [username.strip()]
             cursor.execute(
-                f"UPDATE cuentas SET {', '.join(set_clauses)} WHERE LOWER(TRIM({col_u})) = LOWER(TRIM(%s))",
-                valores_upd
+                f"UPDATE cuentas SET {', '.join(sets)} WHERE LOWER(TRIM({col_u})) = LOWER(TRIM(%s))",
+                vals
             )
         else:
-            campos_sql = ", ".join(datos.keys())
-            placeholders = ", ".join(["%s"] * len(datos))
+            ph = ", ".join(["%s"] * len(datos))
             cursor.execute(
-                f"INSERT INTO cuentas ({campos_sql}) VALUES ({placeholders})",
+                f"INSERT INTO cuentas ({', '.join(datos.keys())}) VALUES ({ph})",
                 list(datos.values())
             )
-
         conn.commit()
         return business_id
     except Exception:
@@ -479,13 +423,11 @@ def validar_login(username, password):
         col_id = "id" if "id" in cols else "1"
         col_num = "numero_twilio" if "numero_twilio" in cols else ("numero_cliente" if "numero_cliente" in cols else f"'{username}'")
         col_biz = "business_id" if "business_id" in cols else "1"
-
         cursor.execute(f"""
             SELECT {col_id}, {col_u}, {col_num}, {col_biz}
             FROM cuentas
             WHERE LOWER(TRIM({col_u})) = LOWER(TRIM(%s)) AND {col_p} = %s
-            ORDER BY ctid DESC
-            LIMIT 1
+            ORDER BY ctid DESC LIMIT 1
         """, (username, password))
         return cursor.fetchone()
     finally:
@@ -500,31 +442,25 @@ def inicializar_servicios_defecto(business_id, es_canina=False):
         cursor.execute("SELECT COUNT(*) FROM servicios WHERE business_id = %s", (business_id,))
         if cursor.fetchone()[0] > 0:
             return
-
-        if es_canina:
-            items = [
-                ("Baño completo", 25000, 1),
-                ("Corte de pelo", 30000, 2),
-                ("Corte de uñas", 12000, 3),
-                ("Limpieza de oídos", 12000, 4),
-                ("Combo completo (Baño + Corte + Uñas + Oídos)", 45000, 5),
-            ]
-        else:
-            items = [
-                ("Corte de cabello", 20000, 1),
-                ("Corte + Barba", 30000, 2),
-                ("Solo Barba", 15000, 3),
-                ("Cepillado / Planchado", 25000, 4),
-                ("Colorimetría / Tratamientos capilares", 45000, 5),
-                ("Manicure y pedicure", 22000, 6),
-            ]
-
+        items = [
+            ("Baño completo", 25000, 1),
+            ("Corte de pelo", 30000, 2),
+            ("Corte de uñas", 12000, 3),
+            ("Limpieza de oídos", 12000, 4),
+            ("Combo completo (Baño + Corte + Uñas + Oídos)", 45000, 5),
+        ] if es_canina else [
+            ("Corte de cabello", 20000, 1),
+            ("Corte + Barba", 30000, 2),
+            ("Solo Barba", 15000, 3),
+            ("Cepillado / Planchado", 25000, 4),
+            ("Colorimetría / Tratamientos capilares", 45000, 5),
+            ("Manicure y pedicure", 22000, 6),
+        ]
         for nombre, precio, orden in items:
             cursor.execute("""
                 INSERT INTO servicios (business_id, nombre, precio, orden, activo)
                 VALUES (%s, %s, %s, %s, TRUE)
             """, (business_id, nombre, precio, orden))
-
         conn.commit()
     except Exception:
         conn.rollback()
@@ -540,8 +476,7 @@ def listar_servicios(business_id):
     try:
         cursor.execute("""
             SELECT id, nombre, precio, orden
-            FROM servicios
-            WHERE business_id = %s AND activo = TRUE
+            FROM servicios WHERE business_id = %s AND activo = TRUE
             ORDER BY orden ASC, id ASC
         """, (business_id,))
         return cursor.fetchall()
@@ -555,11 +490,11 @@ def agregar_servicio(business_id, nombre, precio):
     cursor = conn.cursor()
     try:
         cursor.execute("SELECT COALESCE(MAX(orden), 0) + 1 FROM servicios WHERE business_id = %s", (business_id,))
-        siguiente_orden = cursor.fetchone()[0]
+        orden = cursor.fetchone()[0]
         cursor.execute("""
             INSERT INTO servicios (business_id, nombre, precio, orden, activo)
             VALUES (%s, %s, %s, %s, TRUE)
-        """, (business_id, nombre.strip(), float(precio), siguiente_orden))
+        """, (business_id, nombre.strip(), float(precio), orden))
         conn.commit()
     except Exception:
         conn.rollback()
@@ -573,10 +508,7 @@ def eliminar_servicio(servicio_id, business_id):
     conn = conectar()
     cursor = conn.cursor()
     try:
-        cursor.execute("""
-            DELETE FROM servicios
-            WHERE id = %s AND business_id = %s
-        """, (servicio_id, business_id))
+        cursor.execute("DELETE FROM servicios WHERE id = %s AND business_id = %s", (servicio_id, business_id))
         conn.commit()
     except Exception:
         conn.rollback()
@@ -593,19 +525,299 @@ def guardar_respuesta(tipo, palabra, respuesta, business_id=1):
     cursor = conn.cursor()
     try:
         cursor.execute("""
-            SELECT 1 FROM respuestas
-            WHERE palabra = %s AND business_id = %s
-            LIMIT 1
+            SELECT 1 FROM respuestas WHERE palabra = %s AND business_id = %s LIMIT 1
         """, (palabra, business_id))
-        row = cursor.fetchone()
-        if row:
+        if cursor.fetchone():
             cursor.execute("""
-                UPDATE respuestas
-                SET tipo = %s, respuesta = %s
+                UPDATE respuestas SET tipo = %s, respuesta = %s
                 WHERE palabra = %s AND business_id = %s
             """, (tipo, respuesta, palabra, business_id))
         else:
             cursor.execute("""
                 INSERT INTO respuestas (tipo, palabra, respuesta, business_id)
                 VALUES (%s, %s, %s, %s)
-            """, (tipo, palabra,
+            """, (tipo, palabra, respuesta, business_id))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        cursor.close()
+        conn.close()
+
+
+def obtener_respuesta(tipo, palabra, business_id=None):
+    tipo = normalizar_numero(tipo)
+    palabra = palabra.strip().lower()
+    conn = conectar()
+    cursor = conn.cursor()
+    try:
+        if business_id is not None:
+            cursor.execute("""
+                SELECT respuesta FROM respuestas
+                WHERE palabra = %s AND business_id = %s
+                ORDER BY ctid DESC LIMIT 1
+            """, (palabra, business_id))
+            res = cursor.fetchone()
+            return res[0] if res else None
+
+        cursor.execute("""
+            SELECT respuesta FROM respuestas
+            WHERE palabra = %s AND (tipo = %s OR tipo LIKE %s)
+            ORDER BY ctid DESC LIMIT 1
+        """, (palabra, tipo, f"%{tipo[-10:]}" if len(tipo) >= 10 else tipo))
+        res = cursor.fetchone()
+        return res[0] if res else None
+    finally:
+        cursor.close()
+        conn.close()
+
+
+def listar_respuestas(business_id):
+    conn = conectar()
+    cursor = conn.cursor()
+    try:
+        cols = _obtener_columnas_tabla(cursor, "respuestas")
+        col_id = "id" if "id" in cols else "0"
+        cursor.execute(f"""
+            SELECT {col_id}, palabra, respuesta FROM respuestas
+            WHERE business_id = %s ORDER BY palabra ASC
+        """, (business_id,))
+        return cursor.fetchall()
+    finally:
+        cursor.close()
+        conn.close()
+
+
+def eliminar_respuesta(respuesta_id, business_id):
+    conn = conectar()
+    cursor = conn.cursor()
+    try:
+        cursor.execute("DELETE FROM respuestas WHERE id = %s AND business_id = %s", (respuesta_id, business_id))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        cursor.close()
+        conn.close()
+
+
+def registrar_cliente(numero, negocio, business_id=1, nombre=None, forzar_negocio=False):
+    numero = normalizar_numero(numero)
+    negocio = normalizar_numero(negocio)
+    conn = conectar()
+    cursor = conn.cursor()
+    try:
+        if forzar_negocio:
+            cursor.execute("DELETE FROM clientes WHERE numero = %s", (numero,))
+            cursor.execute("""
+                INSERT INTO clientes (numero, nombre, negocio, business_id, ultimo_mensaje)
+                VALUES (%s, %s, %s, %s, CURRENT_TIMESTAMP)
+            """, (numero, nombre, negocio, business_id))
+        else:
+            cursor.execute("""
+                INSERT INTO clientes (numero, nombre, negocio, business_id, ultimo_mensaje)
+                VALUES (%s, %s, %s, %s, CURRENT_TIMESTAMP)
+                ON CONFLICT (numero, business_id)
+                DO UPDATE SET
+                    nombre = COALESCE(EXCLUDED.nombre, clientes.nombre),
+                    negocio = COALESCE(EXCLUDED.negocio, clientes.negocio),
+                    ultimo_mensaje = CURRENT_TIMESTAMP
+            """, (numero, nombre, negocio, business_id))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        cursor.close()
+        conn.close()
+
+
+def obtener_negocio_por_cliente(numero):
+    numero = normalizar_numero(numero)
+    if not numero:
+        return None
+    conn = conectar()
+    cursor = conn.cursor()
+    try:
+        cursor.execute("""
+            SELECT business_id, negocio FROM clientes
+            WHERE numero = %s AND business_id IS NOT NULL
+            ORDER BY ultimo_mensaje DESC NULLS LAST, id DESC LIMIT 1
+        """, (numero,))
+        return cursor.fetchone()
+    finally:
+        cursor.close()
+        conn.close()
+
+
+def listar_clientes(business_id):
+    conn = conectar()
+    cursor = conn.cursor()
+    try:
+        cursor.execute("""
+            SELECT id, numero, nombre, ultimo_mensaje FROM clientes
+            WHERE business_id = %s ORDER BY ultimo_mensaje DESC NULLS LAST, id DESC
+        """, (business_id,))
+        return cursor.fetchall()
+    finally:
+        cursor.close()
+        conn.close()
+
+
+def guardar_mensaje(cliente, negocio, mensaje, es_bot=False, business_id=1):
+    cliente = normalizar_numero(cliente)
+    negocio = normalizar_numero(negocio)
+    conn = conectar()
+    cursor = conn.cursor()
+    try:
+        cursor.execute("""
+            INSERT INTO mensajes (cliente, negocio, mensaje, es_bot, business_id, fecha)
+            VALUES (%s, %s, %s, %s, %s, CURRENT_TIMESTAMP)
+        """, (cliente, negocio, mensaje or "", bool(es_bot), business_id))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        cursor.close()
+        conn.close()
+
+
+def establecer_estado(cliente, negocio, estado, business_id=1):
+    cliente = normalizar_numero(cliente)
+    negocio = normalizar_numero(negocio)
+    conn = conectar()
+    cursor = conn.cursor()
+    try:
+        cursor.execute("""
+            INSERT INTO estados (cliente, negocio, estado, business_id, actualizado)
+            VALUES (%s, %s, %s, %s, CURRENT_TIMESTAMP)
+            ON CONFLICT (cliente, business_id)
+            DO UPDATE SET negocio = EXCLUDED.negocio, estado = EXCLUDED.estado, actualizado = CURRENT_TIMESTAMP
+        """, (cliente, negocio, estado, business_id))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        cursor.close()
+        conn.close()
+
+
+def obtener_estado(cliente, business_id=1):
+    cliente = normalizar_numero(cliente)
+    conn = conectar()
+    cursor = conn.cursor()
+    try:
+        cursor.execute("""
+            SELECT estado FROM estados
+            WHERE cliente = %s AND business_id = %s
+            ORDER BY actualizado DESC NULLS LAST, id DESC LIMIT 1
+        """, (cliente, business_id))
+        row = cursor.fetchone()
+        return row[0] if row else None
+    finally:
+        cursor.close()
+        conn.close()
+
+
+def limpiar_estado(cliente, business_id=1):
+    cliente = normalizar_numero(cliente)
+    conn = conectar()
+    cursor = conn.cursor()
+    try:
+        cursor.execute("DELETE FROM estados WHERE cliente = %s AND business_id = %s", (cliente, business_id))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        cursor.close()
+        conn.close()
+
+
+def guardar_cita(cliente, negocio, fecha, business_id=1, servicio=None, precio=0, estado="pendiente"):
+    cliente = normalizar_numero(cliente) or (cliente or "Cliente")
+    negocio = normalizar_numero(negocio)
+    conn = conectar()
+    cursor = conn.cursor()
+    try:
+        cursor.execute("""
+            INSERT INTO citas (cliente, negocio, servicio, precio, fecha, estado, business_id, creado)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP)
+        """, (cliente, negocio, servicio, float(precio or 0), fecha, estado, business_id))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        cursor.close()
+        conn.close()
+
+
+def actualizar_estado_cita(cita_id, nuevo_estado, business_id):
+    conn = conectar()
+    cursor = conn.cursor()
+    try:
+        cursor.execute("""
+            UPDATE citas SET estado = %s WHERE id = %s AND business_id = %s
+        """, (nuevo_estado, cita_id, business_id))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        cursor.close()
+        conn.close()
+
+
+def listar_citas(business_id):
+    conn = conectar()
+    cursor = conn.cursor()
+    try:
+        cursor.execute("""
+            SELECT id, cliente, servicio, precio, fecha, estado, creado
+            FROM citas WHERE business_id = %s ORDER BY id DESC
+        """, (business_id,))
+        return cursor.fetchall()
+    finally:
+        cursor.close()
+        conn.close()
+
+
+def obtener_resumen_ingresos(business_id):
+    conn = conectar()
+    cursor = conn.cursor()
+    try:
+        cursor.execute("""
+            SELECT
+                COALESCE(SUM(CASE
+                    WHEN estado = 'completada' AND DATE(creado AT TIME ZONE 'UTC') = CURRENT_DATE
+                    THEN COALESCE(precio, 0) ELSE 0
+                END), 0),
+                COALESCE(SUM(CASE
+                    WHEN estado = 'pendiente' AND DATE(creado AT TIME ZONE 'UTC') = CURRENT_DATE
+                    THEN COALESCE(precio, 0) ELSE 0
+                END), 0),
+                COALESCE(COUNT(CASE
+                    WHEN estado != 'cancelada' AND DATE(creado AT TIME ZONE 'UTC') = CURRENT_DATE
+                    THEN 1
+                END), 0),
+                COALESCE(SUM(CASE
+                    WHEN estado = 'completada'
+                    THEN COALESCE(precio, 0) ELSE 0
+                END), 0)
+            FROM citas WHERE business_id = %s
+        """, (business_id,))
+        row = cursor.fetchone() or (0, 0, 0, 0)
+        return {
+            "cobrado_hoy": float(row[0] or 0),
+            "pendiente_hoy": float(row[1] or 0),
+            "citas_hoy": int(row[2] or 0),
+            "cobrado_total": float(row[3] or 0),
+        }
+    finally:
+        cursor.close()
+        conn.close()
