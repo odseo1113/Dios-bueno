@@ -302,14 +302,14 @@ def obtener_horas_disponibles(
 
     if not profesionales_cfg:
         profesionales_cfg.append({
-            "id": 1,
+            "id": None,
             "nombre": "Atención General",
             "apertura": apertura_defecto,
             "cierre": cierre_defecto,
             "paso": timedelta(minutes=max(15, int(paso_defecto or 30))),
         })
 
-    ids_prof = [p["id"] for p in profesionales_cfg]
+    ids_prof_validos = [p["id"] for p in profesionales_cfg if p["id"] is not None]
 
     cur.execute(
         """
@@ -325,11 +325,11 @@ def obtener_horas_disponibles(
         (tenant_id, fecha_obj),
     )
 
-    ocupadas_por_prof = {pid: [] for pid in ids_prof}
+    ocupadas_por_prof = {pid: [] for pid in ids_prof_validos}
     ocupadas_sin_prof = []
 
     for prof_id, h_ini, h_fin in cur.fetchall():
-        if prof_id in ocupadas_por_prof:
+        if prof_id is not None and prof_id in ocupadas_por_prof:
             ocupadas_por_prof[prof_id].append((h_ini, h_fin))
         else:
             ocupadas_sin_prof.append((h_ini, h_fin))
@@ -352,10 +352,14 @@ def obtener_horas_disponibles(
                 candidato += paso
                 continue
 
-            cruce = any(
-                candidato < f and fin_candidato > i
-                for i, f in ocupadas_por_prof[pid]
-            )
+            if pid is not None:
+                cruce = any(
+                    candidato < f and fin_candidato > i
+                    for i, f in ocupadas_por_prof[pid]
+                )
+            else:
+                cruce = False
+
             if not cruce:
                 clave_hora = candidato.strftime("%H:%M")
                 if clave_hora not in slots_por_hora:
@@ -503,7 +507,7 @@ def procesar_mensaje_whatsapp(telefono: str, cuerpo_mensaje: str) -> str:
                             dur_txt = _formatear_duracion(s["duracion_min"])
                             lineas.append(f"{i}. *{s['nombre']}* — {dur_txt}")
                         lineas.append("\nResponde con el *número* (o *0* para volver).")
-                        _guardar_sesion(cur, telefono, tenant_id, "eligiendo_servicio", {"servicios": servicios})
+                        _guardar_sesion(cur, telefono, tenant_id, "eligiendo_servicio", {})
                         return "\n".join(lineas)
 
                     if cmd == "2":
@@ -522,7 +526,7 @@ def procesar_mensaje_whatsapp(telefono: str, cuerpo_mensaje: str) -> str:
                     return _menu_principal_texto(tenant)
 
                 if paso == "eligiendo_servicio":
-                    servicios = datos.get("servicios") or _listar_servicios(cur, tenant_id)
+                    servicios = _listar_servicios(cur, tenant_id)
                     if not cmd.isdigit() or not (1 <= int(cmd) <= len(servicios)):
                         return "Por favor escribe un *número* válido de la lista (o *0* para volver)."
                     elegido = servicios[int(cmd) - 1]
