@@ -49,9 +49,20 @@ def _col_clave(cols):
 
 def _asegurar_id_serial(cursor, tabla):
     cols = _obtener_columnas_tabla(cursor, tabla)
+    cursor.execute("""
+        SELECT COUNT(*)
+        FROM information_schema.table_constraints
+        WHERE table_schema = 'public'
+          AND table_name = %s
+          AND constraint_type = 'PRIMARY KEY'
+    """, (tabla,))
+    tiene_pk = cursor.fetchone()[0] > 0
+
     if "id" not in cols:
-        cursor.execute(f"ALTER TABLE {tabla} ADD COLUMN id SERIAL PRIMARY KEY")
+        pk_sql = "" if tiene_pk else " PRIMARY KEY"
+        cursor.execute(f"ALTER TABLE {tabla} ADD COLUMN id SERIAL{pk_sql}")
         return
+
     cursor.execute("SELECT pg_get_serial_sequence(%s, 'id')", (tabla,))
     seq = cursor.fetchone()[0]
     if not seq:
