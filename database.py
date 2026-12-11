@@ -19,6 +19,8 @@ def normalizar_numero(numero):
 
 def _inferir_tipo_negocio(nombre):
     texto = (nombre or "").lower()
+    if any(p in texto for p in ["conjunto", "residencial", "condominio", "torre", "apartamento", "apto", "porteria", "portería"]):
+        return "conjunto"
     if any(p in texto for p in ["canina", "perro", "mascota", "dog", "pet"]):
         return "canina"
     return "salon"
@@ -110,6 +112,24 @@ def init_db():
             SET tipo = COALESCE(NULLIF(tipo, ''), 'general')
             WHERE tipo IS NULL OR tipo = ''
         """)
+
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS tenants (
+                id SERIAL PRIMARY KEY,
+                nombre TEXT NOT NULL,
+                tipo_nicho VARCHAR(40) NOT NULL DEFAULT 'salon',
+                demo_activo BOOLEAN NOT NULL DEFAULT FALSE,
+                creado TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        for col, ddl in [
+            ("nombre", "TEXT"),
+            ("tipo_nicho", "VARCHAR(40) DEFAULT 'salon'"),
+            ("demo_activo", "BOOLEAN DEFAULT FALSE"),
+            ("creado", "TIMESTAMP DEFAULT CURRENT_TIMESTAMP"),
+        ]:
+            cursor.execute(f"ALTER TABLE tenants ADD COLUMN IF NOT EXISTS {col} {ddl}")
+        _asegurar_id_serial(cursor, "tenants")
 
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS numeros_twilio (
@@ -301,6 +321,38 @@ def init_db():
                 true
             )
         """)
+
+        cursor.execute("""
+            INSERT INTO tenants (id, nombre, tipo_nicho, demo_activo)
+            SELECT
+                id,
+                COALESCE(NULLIF(name, ''), NULLIF(nombre, ''), 'Negocio ' || id),
+                CASE
+                    WHEN LOWER(COALESCE(tipo, '') || ' ' || COALESCE(name, '') || ' ' || COALESCE(nombre, ''))
+                         ~ '(conjunto|residencial|condominio|torre|apartamento|apto|porteria|portería)'
+                        THEN 'conjunto'
+                    WHEN LOWER(COALESCE(tipo, '') || ' ' || COALESCE(name, '') || ' ' || COALESCE(nombre, ''))
+                         ~ '(canina|perro|mascota|dog|pet)'
+                        THEN 'canina'
+                    ELSE 'salon'
+                END,
+                (id = 1)
+            FROM businesses
+            ON CONFLICT (id) DO NOTHING
+        """)
+        cursor.execute("""
+            INSERT INTO tenants (nombre, tipo_nicho, demo_activo)
+            SELECT 'Conjunto Residencial Demo', 'conjunto', FALSE
+            WHERE NOT EXISTS (SELECT 1 FROM tenants WHERE tipo_nicho = 'conjunto')
+        """)
+        cursor.execute("""
+            SELECT setval(
+                pg_get_serial_sequence('tenants', 'id'),
+                COALESCE((SELECT MAX(id) FROM tenants), 1),
+                true
+            )
+        """)
+
         cursor.execute("""
             INSERT INTO numeros_twilio (numero, en_uso)
             VALUES ('573229252177', FALSE)
@@ -375,6 +427,21 @@ def crear_negocio(nombre, whatsapp_number):
             INSERT INTO businesses ({", ".join(campos)}) VALUES ({ph}) RETURNING id
         """, valores)
         biz_id = cursor.fetchone()[0]
+
+        cursor.execute("""
+            INSERT INTO tenants (id, nombre, tipo_nicho, demo_activo)
+            VALUES (%s, %s, %s, FALSE)
+            ON CONFLICT (id) DO UPDATE SET
+                nombre = EXCLUDED.nombre,
+                tipo_nicho = EXCLUDED.tipo_nicho
+        """, (biz_id, nombre, tipo_inferido))
+        cursor.execute("""
+            SELECT setval(
+                pg_get_serial_sequence('tenants', 'id'),
+                COALESCE((SELECT MAX(id) FROM tenants), 1),
+                true
+            )
+        """)
         conn.commit()
         return biz_id
     except Exception:
