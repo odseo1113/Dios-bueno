@@ -34,9 +34,19 @@ def create_app():
         except Exception as e:
             print("❌ ERROR init_db:", e)
 
-    # 🔥 BLUEPRINT
+    # 🔥 BLUEPRINT PRINCIPAL EXISTENTE
     from .routes import main
     app.register_blueprint(main)
+
+    # 🔥 NUEVO BLUEPRINT MULTI-NICHO (CRM + BI + CALENDARIO + CONJUNTOS/SALONES)
+    from automatizacion_multi import multi_bp, inicializar_esquema_multi
+    with app.app_context():
+        try:
+            inicializar_esquema_multi()
+            print("✅ Esquema multi-nicho verificado correctamente")
+        except Exception as e:
+            print("⚠️ Aviso esquema multi-nicho:", e)
+    app.register_blueprint(multi_bp)
 
     # 🔥 DEBUG CLAVE
     print("🔥 RUTAS REGISTRADAS:")
