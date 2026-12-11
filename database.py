@@ -220,6 +220,9 @@ def init_db():
             ("actualizado", "TIMESTAMP DEFAULT CURRENT_TIMESTAMP"),
         ]:
             cursor.execute(f"ALTER TABLE estados ADD COLUMN IF NOT EXISTS {col} {ddl}")
+        cols_estados = _obtener_columnas_tabla(cursor, "estados")
+        if "numero" in cols_estados:
+            cursor.execute("ALTER TABLE estados ALTER COLUMN numero DROP NOT NULL")
         _asegurar_id_serial(cursor, "estados")
         cursor.execute("""
             CREATE UNIQUE INDEX IF NOT EXISTS idx_estados_cliente_business_id
@@ -706,16 +709,38 @@ def establecer_estado(cliente, negocio, estado, business_id=1):
     conn = conectar()
     cursor = conn.cursor()
     try:
-        cursor.execute("""
-            UPDATE estados
-            SET negocio = %s, estado = %s, actualizado = CURRENT_TIMESTAMP
-            WHERE cliente = %s AND business_id = %s
-        """, (negocio, estado, cliente, business_id))
-        if cursor.rowcount == 0:
+        cols_estados = _obtener_columnas_tabla(cursor, "estados")
+        tiene_numero = "numero" in cols_estados
+
+        if tiene_numero:
             cursor.execute("""
-                INSERT INTO estados (cliente, negocio, estado, business_id, actualizado)
-                VALUES (%s, %s, %s, %s, CURRENT_TIMESTAMP)
-            """, (cliente, negocio, estado, business_id))
+                UPDATE estados
+                SET numero = COALESCE(numero, %s),
+                    cliente = %s,
+                    negocio = %s,
+                    estado = %s,
+                    actualizado = CURRENT_TIMESTAMP
+                WHERE (cliente = %s OR numero = %s) AND business_id = %s
+            """, (cliente, cliente, negocio, estado, cliente, cliente, business_id))
+        else:
+            cursor.execute("""
+                UPDATE estados
+                SET negocio = %s, estado = %s, actualizado = CURRENT_TIMESTAMP
+                WHERE cliente = %s AND business_id = %s
+            """, (negocio, estado, cliente, business_id))
+
+        if cursor.rowcount == 0:
+            if tiene_numero:
+                cursor.execute("""
+                    INSERT INTO estados (numero, cliente, negocio, estado, business_id, actualizado)
+                    VALUES (%s, %s, %s, %s, %s, CURRENT_TIMESTAMP)
+                """, (cliente, cliente, negocio, estado, business_id))
+            else:
+                cursor.execute("""
+                    INSERT INTO estados (cliente, negocio, estado, business_id, actualizado)
+                    VALUES (%s, %s, %s, %s, CURRENT_TIMESTAMP)
+                """, (cliente, negocio, estado, business_id))
+
         conn.commit()
     except Exception:
         conn.rollback()
