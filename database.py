@@ -221,6 +221,10 @@ def init_db():
         ]:
             cursor.execute(f"ALTER TABLE estados ADD COLUMN IF NOT EXISTS {col} {ddl}")
         _asegurar_id_serial(cursor, "estados")
+        cursor.execute("""
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_estados_cliente_business_id
+            ON estados (cliente, business_id)
+        """)
 
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS citas (
@@ -703,132 +707,9 @@ def establecer_estado(cliente, negocio, estado, business_id=1):
     cursor = conn.cursor()
     try:
         cursor.execute("""
-            INSERT INTO estados (cliente, negocio, estado, business_id, actualizado)
-            VALUES (%s, %s, %s, %s, CURRENT_TIMESTAMP)
-            ON CONFLICT (cliente, business_id)
-            DO UPDATE SET negocio = EXCLUDED.negocio, estado = EXCLUDED.estado, actualizado = CURRENT_TIMESTAMP
-        """, (cliente, negocio, estado, business_id))
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        cursor.close()
-        conn.close()
-
-
-def obtener_estado(cliente, business_id=1):
-    cliente = normalizar_numero(cliente)
-    conn = conectar()
-    cursor = conn.cursor()
-    try:
-        cursor.execute("""
-            SELECT estado FROM estados
+            UPDATE estados
+            SET negocio = %s, estado = %s, actualizado = CURRENT_TIMESTAMP
             WHERE cliente = %s AND business_id = %s
-            ORDER BY actualizado DESC NULLS LAST, id DESC LIMIT 1
-        """, (cliente, business_id))
-        row = cursor.fetchone()
-        return row[0] if row else None
-    finally:
-        cursor.close()
-        conn.close()
-
-
-def limpiar_estado(cliente, business_id=1):
-    cliente = normalizar_numero(cliente)
-    conn = conectar()
-    cursor = conn.cursor()
-    try:
-        cursor.execute("DELETE FROM estados WHERE cliente = %s AND business_id = %s", (cliente, business_id))
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        cursor.close()
-        conn.close()
-
-
-def guardar_cita(cliente, negocio, fecha, business_id=1, servicio=None, precio=0, estado="pendiente"):
-    cliente = normalizar_numero(cliente) or (cliente or "Cliente")
-    negocio = normalizar_numero(negocio)
-    conn = conectar()
-    cursor = conn.cursor()
-    try:
-        cursor.execute("""
-            INSERT INTO citas (cliente, negocio, servicio, precio, fecha, estado, business_id, creado)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP)
-        """, (cliente, negocio, servicio, float(precio or 0), fecha, estado, business_id))
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        cursor.close()
-        conn.close()
-
-
-def actualizar_estado_cita(cita_id, nuevo_estado, business_id):
-    conn = conectar()
-    cursor = conn.cursor()
-    try:
-        cursor.execute("""
-            UPDATE citas SET estado = %s WHERE id = %s AND business_id = %s
-        """, (nuevo_estado, cita_id, business_id))
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        cursor.close()
-        conn.close()
-
-
-def listar_citas(business_id):
-    conn = conectar()
-    cursor = conn.cursor()
-    try:
-        cursor.execute("""
-            SELECT id, cliente, servicio, precio, fecha, estado, creado
-            FROM citas WHERE business_id = %s ORDER BY id DESC
-        """, (business_id,))
-        return cursor.fetchall()
-    finally:
-        cursor.close()
-        conn.close()
-
-
-def obtener_resumen_ingresos(business_id):
-    conn = conectar()
-    cursor = conn.cursor()
-    try:
-        cursor.execute("""
-            SELECT
-                COALESCE(SUM(CASE
-                    WHEN estado = 'completada' AND DATE(creado AT TIME ZONE 'UTC') = CURRENT_DATE
-                    THEN COALESCE(precio, 0) ELSE 0
-                END), 0),
-                COALESCE(SUM(CASE
-                    WHEN estado = 'pendiente' AND DATE(creado AT TIME ZONE 'UTC') = CURRENT_DATE
-                    THEN COALESCE(precio, 0) ELSE 0
-                END), 0),
-                COALESCE(COUNT(CASE
-                    WHEN estado != 'cancelada' AND DATE(creado AT TIME ZONE 'UTC') = CURRENT_DATE
-                    THEN 1
-                END), 0),
-                COALESCE(SUM(CASE
-                    WHEN estado = 'completada'
-                    THEN COALESCE(precio, 0) ELSE 0
-                END), 0)
-            FROM citas WHERE business_id = %s
-        """, (business_id,))
-        row = cursor.fetchone() or (0, 0, 0, 0)
-        return {
-            "cobrado_hoy": float(row[0] or 0),
-            "pendiente_hoy": float(row[1] or 0),
-            "citas_hoy": int(row[2] or 0),
-            "cobrado_total": float(row[3] or 0),
-        }
-    finally:
-        cursor.close()
-        conn.close()
+        """, (negocio, estado, cliente, business_id))
+        if cursor.rowcount == 0:
+            cursor.execute("""
