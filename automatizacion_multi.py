@@ -153,16 +153,28 @@ def inicializar_esquema_multi():
                     """)
 
                 cur.execute("""
-                    INSERT INTO tenants (nombre, tipo_nicho, demo_activo)
-                    SELECT 'Conjunto Residencial Demo', 'conjunto', FALSE
+                    SELECT setval(
+                        pg_get_serial_sequence('tenants', 'id'),
+                        COALESCE((SELECT MAX(id) FROM tenants), 0) + 1,
+                        false
+                    );
+                """)
+
+                cur.execute("""
+                    INSERT INTO tenants (id, nombre, tipo_nicho, demo_activo)
+                    SELECT
+                        COALESCE((SELECT MAX(id) FROM tenants), 0) + 1,
+                        'Conjunto Residencial Demo',
+                        'conjunto',
+                        FALSE
                     WHERE NOT EXISTS (SELECT 1 FROM tenants WHERE tipo_nicho = 'conjunto');
                 """)
 
                 cur.execute("""
                     SELECT setval(
                         pg_get_serial_sequence('tenants', 'id'),
-                        COALESCE((SELECT MAX(id) FROM tenants), 1),
-                        true
+                        COALESCE((SELECT MAX(id) FROM tenants), 0) + 1,
+                        false
                     );
                 """)
 
