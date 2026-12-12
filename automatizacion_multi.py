@@ -57,6 +57,27 @@ def _parsear_hora(valor, por_defecto: time) -> time:
     return por_defecto
 
 
+def _condicion_cuenta(cur, tabla: str, alias: str = "") -> tuple[str, list]:
+    pref = f"{alias}." if alias else ""
+    cols = _cols_tabla(cur, tabla)
+    if "tenant_id" in cols and "business_id" in cols:
+        return f"({pref}tenant_id = %s OR {pref}business_id = %s)", []
+    if "tenant_id" in cols:
+        return f"{pref}tenant_id = %s", []
+    if "business_id" in cols:
+        return f"{pref}business_id = %s", []
+    return "TRUE", []
+
+
+def _params_cuenta(cur, tabla: str, tenant_id: int) -> tuple:
+    cols = _cols_tabla(cur, tabla)
+    if "tenant_id" in cols and "business_id" in cols:
+        return (tenant_id, tenant_id)
+    if "tenant_id" in cols or "business_id" in cols:
+        return (tenant_id,)
+    return ()
+
+
 def inicializar_esquema_multi():
     conn = get_db_connection()
     try:
@@ -115,6 +136,7 @@ def inicializar_esquema_multi():
                 cols_citas = _cols_tabla(cur, "citas")
                 if "business_id" in cols_citas:
                     cur.execute("UPDATE citas SET tenant_id = business_id WHERE tenant_id IS NULL AND business_id IS NOT NULL;")
+                    cur.execute("UPDATE citas SET business_id = tenant_id WHERE business_id IS NULL AND tenant_id IS NOT NULL;")
                 if "cliente" in cols_citas:
                     cur.execute("UPDATE citas SET cliente_telefono = cliente WHERE cliente_telefono IS NULL AND cliente IS NOT NULL;")
                 if "servicio" in cols_citas:
@@ -191,25 +213,55 @@ def inicializar_esquema_multi():
                         WHERE id = (SELECT id FROM tenants ORDER BY id ASC LIMIT 1);
                     """)
 
-                cur.execute("SELECT id, nombre FROM tenants;")
-                for tid, tnombre in cur.fetchall():
+                cur.execute("SELECT id, nombre, tipo_nicho FROM tenants;")
+                for tid, tnombre, tnicho in cur.fetchall():
+                    nicho_txt = (tnicho or "").lower()
+                    nom_txt = (tnombre or "").lower()
+                    es_salon_o_canina = (
+                        "salon" in nicho_txt or "salón" in nicho_txt or "peluquer" in nicho_txt or "canin" in nicho_txt
+                        or "salon" in nom_txt or "salón" in nom_txt or "peluquer" in nom_txt or "canin" in nom_txt
+                    )
+
                     cur.execute("SELECT COUNT(*) FROM profesionales WHERE tenant_id = %s;", (tid,))
                     if cur.fetchone()[0] == 0:
-                        cur.execute(
-                            """
-                            INSERT INTO profesionales (tenant_id, nombre, especialidad, hora_apertura, hora_cierre, paso_min, activo)
-                            VALUES (%s, %s, %s, '08:00:00', '19:00:00', 30, TRUE);
-                            """,
-                            (tid, f"Atención {tnombre}", "General"),
-                        )
+                        if es_salon_o_canina:
+                            cur.execute(
+                                """
+                                INSERT INTO profesionales (tenant_id, nombre, especialidad, hora_apertura, hora_cierre, paso_min, activo)
+                                VALUES (%s, %s, %s, '09:00:00', '20:30:00', 30, TRUE);
+                                """,
+                                (tid, f"Estilista / Especialista {tnombre}", "Peluquería y Estética"),
+                            )
+                        else:
+                            cur.execute(
+                                """
+                                INSERT INTO profesionales (tenant_id, nombre, especialidad, hora_apertura, hora_cierre, paso_min, activo)
+                                VALUES (%s, %s, %s, '08:00:00', '19:00:00', 30, TRUE);
+                                """,
+                                (tid, f"Atención {tnombre}", "General"),
+                            )
 
-                    cur.execute("SELECT COUNT(*) FROM servicios WHERE COALESCE(tenant_id, business_id) = %s;", (tid,))
+                    cond_srv, _ = _condicion_cuenta(cur, "servicios")
+                    cur.execute(f"SELECT COUNT(*) FROM servicios WHERE {cond_srv};", _params_cuenta(cur, "servicios", tid))
                     if cur.fetchone()[0] == 0:
-                        items_base = [
-                            ("Atención / Consulta Estándar", 30, 0),
-                            ("Sesión / Valoración Extendida", 60, 0),
-                            ("Reserva de Espacio / Trámite", 90, 0),
-                        ]
+                        if "canin" in nicho_txt or "canin" in nom_txt:
+                            items_base = [
+                                ("Baño y Secado Canino", 45, 35000),
+                                ("Corte y Estética Canina", 60, 50000),
+                                ("Profilaxis / Cuidado Especial", 40, 40000),
+                            ]
+                        elif "salon" in nicho_txt or "salón" in nicho_txt or "peluquer" in nicho_txt or "salon" in nom_txt or "salón" in nom_txt or "peluquer" in nom_txt:
+                            items_base = [
+                                ("Corte y Peinado", 40, 30000),
+                                ("Coloración / Tratamiento Capilar", 90, 85000),
+                                ("Manicure y Pedicure", 60, 45000),
+                            ]
+                        else:
+                            items_base = [
+                                ("Atención / Consulta Estándar", 30, 0),
+                                ("Sesión / Valoración Extendida", 60, 0),
+                                ("Reserva de Espacio / Trámite", 90, 0),
+                            ]
                         for i_nom, i_dur, i_pre in items_base:
                             cur.execute(
                                 """
@@ -258,7 +310,6 @@ def cambiar_tenant_demo(tenant_id_elegido: int):
                     "UPDATE tenants SET demo_activo = TRUE WHERE id = %s;",
                     (int(tenant_id_elegido),),
                 )
-                cur.execute("DELETE FROM sesiones_chat;")
     finally:
         conn.close()
 
@@ -310,19 +361,20 @@ def obtener_horas_disponibles(
         })
 
     ids_prof_validos = [p["id"] for p in profesionales_cfg if p["id"] is not None]
+    cond_citas, _ = _condicion_cuenta(cur, "citas")
 
     cur.execute(
-        """
+        f"""
         SELECT profesional_id,
                hora_inicio,
                COALESCE(hora_fin, hora_inicio + (COALESCE(duracion_total_min, 30) * INTERVAL '1 minute')) AS hora_fin
         FROM citas
-        WHERE COALESCE(tenant_id, business_id) = %s
+        WHERE {cond_citas}
           AND hora_inicio IS NOT NULL
           AND DATE(hora_inicio) = %s
           AND estado NOT IN ('cancelada', 'no_asistio');
         """,
-        (tenant_id, fecha_obj),
+        _params_cuenta(cur, "citas", tenant_id) + (fecha_obj,),
     )
 
     ocupadas_por_prof = {pid: [] for pid in ids_prof_validos}
@@ -444,14 +496,15 @@ def _guardar_sesion(cur, telefono: str, tenant_id: int, paso: str, datos: dict):
 
 
 def _listar_servicios(cur, tenant_id: int):
+    cond_srv, _ = _condicion_cuenta(cur, "servicios")
     cur.execute(
-        """
+        f"""
         SELECT id, nombre, duracion_min, precio
         FROM servicios
-        WHERE COALESCE(tenant_id, business_id) = %s AND COALESCE(activo, TRUE) = TRUE
+        WHERE {cond_srv} AND COALESCE(activo, TRUE) = TRUE
         ORDER BY id ASC;
         """,
-        (tenant_id,),
+        _params_cuenta(cur, "servicios", tenant_id),
     )
     return [
         {
@@ -465,8 +518,19 @@ def _listar_servicios(cur, tenant_id: int):
 
 
 def _menu_principal_texto(tenant: dict) -> str:
+    nicho = (tenant.get("tipo_nicho") or "").lower()
+    nombre = (tenant.get("nombre") or "").lower()
+    if "canin" in nicho or "canin" in nombre:
+        subtitulo = "Cuidado y estética canina"
+    elif "salon" in nicho or "salón" in nicho or "peluquer" in nicho or "salon" in nombre or "salón" in nombre or "peluquer" in nombre:
+        subtitulo = "Salón y estética"
+    elif "conjunto" in nicho or "conjunto" in nombre:
+        subtitulo = "Gestión de reservas y novedades"
+    else:
+        subtitulo = "Atención y reservas"
+
     return (
-        f"✨ *{tenant['nombre']}*\n"
+        f"✨ *{tenant['nombre']}* — _{subtitulo}_\n"
         "¿Cómo te podemos asistir?\n\n"
         "1. 📅 *Agendar / Reservar* (según duración y horario disponible)\n"
         "2. 🔍 *Consultar mis turnos o reservas activas*\n"
@@ -569,31 +633,60 @@ def procesar_mensaje_whatsapp(telefono: str, cuerpo_mensaje: str) -> str:
                     srv_nombre = servicio.get("nombre", "Atención")
                     fecha_txt = f"{dia_sel.get('etiqueta')} {hora_sel['hora']}"
 
-                    cur.execute(
-                        """
-                        INSERT INTO citas (
-                            tenant_id, cliente, cliente_telefono, servicio, servicio_nombre,
-                            precio, fecha, duracion_total_min, hora_inicio, hora_fin,
-                            profesional_id, estado, monto, pagado
+                    cols_citas = _cols_tabla(cur, "citas")
+                    if "business_id" in cols_citas:
+                        cur.execute(
+                            """
+                            INSERT INTO citas (
+                                tenant_id, business_id, cliente, cliente_telefono, servicio, servicio_nombre,
+                                precio, fecha, duracion_total_min, hora_inicio, hora_fin,
+                                profesional_id, estado, monto, pagado
+                            )
+                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'agendada', %s, FALSE)
+                            RETURNING id;
+                            """,
+                            (
+                                tenant_id,
+                                tenant_id,
+                                telefono,
+                                telefono,
+                                srv_nombre,
+                                srv_nombre,
+                                monto,
+                                fecha_txt,
+                                dur_min,
+                                dt_inicio,
+                                dt_fin,
+                                hora_sel.get("profesional_id"),
+                                monto,
+                            ),
                         )
-                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'agendada', %s, FALSE)
-                        RETURNING id;
-                        """,
-                        (
-                            tenant_id,
-                            telefono,
-                            telefono,
-                            srv_nombre,
-                            srv_nombre,
-                            monto,
-                            fecha_txt,
-                            dur_min,
-                            dt_inicio,
-                            dt_fin,
-                            hora_sel.get("profesional_id"),
-                            monto,
-                        ),
-                    )
+                    else:
+                        cur.execute(
+                            """
+                            INSERT INTO citas (
+                                tenant_id, cliente, cliente_telefono, servicio, servicio_nombre,
+                                precio, fecha, duracion_total_min, hora_inicio, hora_fin,
+                                profesional_id, estado, monto, pagado
+                            )
+                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'agendada', %s, FALSE)
+                            RETURNING id;
+                            """,
+                            (
+                                tenant_id,
+                                telefono,
+                                telefono,
+                                srv_nombre,
+                                srv_nombre,
+                                monto,
+                                fecha_txt,
+                                dur_min,
+                                dt_inicio,
+                                dt_fin,
+                                hora_sel.get("profesional_id"),
+                                monto,
+                            ),
+                        )
                     cita_id = cur.fetchone()[0]
                     _guardar_sesion(cur, telefono, tenant_id, "menu", {})
 
@@ -637,17 +730,18 @@ def procesar_mensaje_whatsapp(telefono: str, cuerpo_mensaje: str) -> str:
 
 
 def _ver_citas_activas(cur, telefono: str, tenant_id: int) -> str:
+    cond_citas, _ = _condicion_cuenta(cur, "citas")
     cur.execute(
-        """
+        f"""
         SELECT id, COALESCE(servicio_nombre, servicio), hora_inicio, hora_fin, estado
         FROM citas
-        WHERE COALESCE(tenant_id, business_id) = %s
+        WHERE {cond_citas}
           AND COALESCE(cliente_telefono, cliente) = %s
           AND estado NOT IN ('cancelada', 'no_asistio')
-        ORDER BY hora_inicio ASC NULLS LAST, id DESC
+        ORDER BY id DESC
         LIMIT 5;
         """,
-        (tenant_id, telefono),
+        _params_cuenta(cur, "citas", tenant_id) + (telefono,),
     )
     rows = cur.fetchall()
     if not rows:
@@ -681,17 +775,18 @@ def _ver_pqrs(cur, telefono: str, tenant_id: int) -> str:
 
 
 def _cancelar_ultima_cita(cur, telefono: str, tenant_id: int) -> str:
+    cond_citas, _ = _condicion_cuenta(cur, "citas")
     cur.execute(
-        """
+        f"""
         SELECT id, COALESCE(servicio_nombre, servicio), hora_inicio, hora_fin
         FROM citas
-        WHERE COALESCE(tenant_id, business_id) = %s
+        WHERE {cond_citas}
           AND COALESCE(cliente_telefono, cliente) = %s
           AND estado NOT IN ('cancelada', 'no_asistio')
-        ORDER BY hora_inicio DESC NULLS LAST, id DESC
+        ORDER BY id DESC
         LIMIT 1;
         """,
-        (tenant_id, telefono),
+        _params_cuenta(cur, "citas", tenant_id) + (telefono,),
     )
     row = cur.fetchone()
     if not row:
@@ -699,14 +794,14 @@ def _cancelar_ultima_cita(cur, telefono: str, tenant_id: int) -> str:
 
     cita_id, serv, h_ini, h_fin = row
     cur.execute(
-        """
+        f"""
         UPDATE citas
         SET estado = 'cancelada',
             alerta_cancelacion = TRUE,
             reflejado_en_chat = TRUE
-        WHERE id = %s AND COALESCE(tenant_id, business_id) = %s;
+        WHERE id = %s AND {cond_citas};
         """,
-        (cita_id, tenant_id),
+        (cita_id,) + _params_cuenta(cur, "citas", tenant_id),
     )
     _guardar_sesion(cur, telefono, tenant_id, "menu", {})
     rango_txt = (h_ini.strftime("%Y-%m-%d %H:%M") if h_ini else "") + (f" - {h_fin.strftime('%H:%M')}" if h_fin else "")
@@ -721,34 +816,35 @@ def actualizar_estado_cita_crm(tenant_id: int, cita_id: int, accion: str):
     try:
         with conn:
             with conn.cursor() as cur:
+                cond_citas, _ = _condicion_cuenta(cur, "citas")
                 if accion == "pagar":
                     cur.execute(
-                        """
+                        f"""
                         UPDATE citas
                         SET pagado = TRUE, estado = 'completada'
-                        WHERE id = %s AND COALESCE(tenant_id, business_id) = %s;
+                        WHERE id = %s AND {cond_citas};
                         """,
-                        (cita_id, tenant_id),
+                        (cita_id,) + _params_cuenta(cur, "citas", tenant_id),
                     )
                 elif accion == "cancelar":
                     cur.execute(
-                        """
+                        f"""
                         UPDATE citas
                         SET estado = 'cancelada',
                             alerta_cancelacion = TRUE,
                             reflejado_en_chat = TRUE
-                        WHERE id = %s AND COALESCE(tenant_id, business_id) = %s;
+                        WHERE id = %s AND {cond_citas};
                         """,
-                        (cita_id, tenant_id),
+                        (cita_id,) + _params_cuenta(cur, "citas", tenant_id),
                     )
                 elif accion == "limpiar_alertas":
                     cur.execute(
-                        """
+                        f"""
                         UPDATE citas
                         SET alerta_cancelacion = FALSE
-                        WHERE COALESCE(tenant_id, business_id) = %s;
+                        WHERE {cond_citas};
                         """,
-                        (tenant_id,),
+                        _params_cuenta(cur, "citas", tenant_id),
                     )
     finally:
         conn.close()
@@ -787,21 +883,24 @@ def obtener_analitica_bi(tenant_id: int):
     conn = get_db_connection()
     try:
         with conn.cursor() as cur:
+            cond_c, _ = _condicion_cuenta(cur, "citas", "c")
+            p_c = _params_cuenta(cur, "citas", tenant_id)
+
             cur.execute(
-                """
+                f"""
                 SELECT
                     TO_CHAR(gs.dia, 'DD Mon') AS etiqueta,
                     COUNT(c.id) AS total_citas,
                     COALESCE(SUM(CASE WHEN c.pagado = TRUE OR c.estado = 'completada' THEN COALESCE(c.monto, c.precio, 0) ELSE 0 END), 0) AS ingresos
                 FROM generate_series(CURRENT_DATE - INTERVAL '13 days', CURRENT_DATE, INTERVAL '1 day') AS gs(dia)
                 LEFT JOIN citas c
-                    ON COALESCE(c.tenant_id, c.business_id) = %s
-                   AND DATE(c.hora_inicio) = DATE(gs.dia)
+                    ON {cond_c}
+                   AND DATE(COALESCE(c.hora_inicio, CURRENT_TIMESTAMP)) = DATE(gs.dia)
                    AND c.estado NOT IN ('cancelada', 'no_asistio')
                 GROUP BY gs.dia
                 ORDER BY gs.dia ASC;
                 """,
-                (tenant_id,),
+                p_c,
             )
             filas_dias = cur.fetchall()
             dias_labels = [r[0] for r in filas_dias]
@@ -809,7 +908,7 @@ def obtener_analitica_bi(tenant_id: int):
             dias_ingresos = [float(r[2]) for r in filas_dias]
 
             cur.execute(
-                """
+                f"""
                 SELECT
                     TO_CHAR(gs.mes, 'Mon YYYY') AS etiqueta,
                     COUNT(c.id) AS total_citas,
@@ -820,13 +919,13 @@ def obtener_analitica_bi(tenant_id: int):
                     INTERVAL '1 month'
                 ) AS gs(mes)
                 LEFT JOIN citas c
-                    ON COALESCE(c.tenant_id, c.business_id) = %s
-                   AND DATE_TRUNC('month', c.hora_inicio) = gs.mes
+                    ON {cond_c}
+                   AND DATE_TRUNC('month', COALESCE(c.hora_inicio, CURRENT_TIMESTAMP)) = gs.mes
                    AND c.estado NOT IN ('cancelada', 'no_asistio')
                 GROUP BY gs.mes
                 ORDER BY gs.mes ASC;
                 """,
-                (tenant_id,),
+                p_c,
             )
             filas_meses = cur.fetchall()
             meses_labels = [r[0] for r in filas_meses]
@@ -872,28 +971,31 @@ def obtener_datos_panel(tenant_id: int):
                 for r in cur.fetchall()
             ]
 
+            cond_citas, _ = _condicion_cuenta(cur, "citas")
+            p_citas = _params_cuenta(cur, "citas", tenant_id)
+
             cur.execute(
-                """
+                f"""
                 SELECT
-                    COALESCE(SUM(CASE WHEN DATE(hora_inicio) = CURRENT_DATE AND estado != 'cancelada' AND (pagado = TRUE OR estado = 'completada') THEN COALESCE(monto, precio, 0) ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN DATE(hora_inicio) = CURRENT_DATE AND estado != 'cancelada' AND pagado = FALSE AND estado != 'completada' THEN COALESCE(monto, precio, 0) ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN DATE(COALESCE(hora_inicio, CURRENT_TIMESTAMP)) = CURRENT_DATE AND estado != 'cancelada' AND (pagado = TRUE OR estado = 'completada') THEN COALESCE(monto, precio, 0) ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN DATE(COALESCE(hora_inicio, CURRENT_TIMESTAMP)) = CURRENT_DATE AND estado != 'cancelada' AND pagado = FALSE AND estado != 'completada' THEN COALESCE(monto, precio, 0) ELSE 0 END), 0),
                     COALESCE(SUM(CASE WHEN estado != 'cancelada' AND (pagado = TRUE OR estado = 'completada') THEN COALESCE(monto, precio, 0) ELSE 0 END), 0)
                 FROM citas
-                WHERE COALESCE(tenant_id, business_id) = %s;
+                WHERE {cond_citas};
                 """,
-                (tenant_id,),
+                p_citas,
             )
             fin = cur.fetchone() or (0, 0, 0)
 
             cur.execute(
-                """
+                f"""
                 SELECT id, COALESCE(cliente_telefono, cliente), COALESCE(servicio_nombre, servicio), hora_inicio, hora_fin, duracion_total_min, estado, reflejado_en_chat
                 FROM citas
-                WHERE COALESCE(tenant_id, business_id) = %s AND estado = 'cancelada' AND alerta_cancelacion = TRUE
+                WHERE {cond_citas} AND estado = 'cancelada' AND alerta_cancelacion = TRUE
                 ORDER BY id DESC
                 LIMIT 10;
                 """,
-                (tenant_id,),
+                p_citas,
             )
             alertas = [
                 {
@@ -910,21 +1012,21 @@ def obtener_datos_panel(tenant_id: int):
             ]
 
             cur.execute(
-                """
-                SELECT id, COALESCE(cliente_telefono, cliente), COALESCE(servicio_nombre, servicio), hora_inicio, hora_fin, duracion_total_min, estado, COALESCE(monto, precio, 0), (pagado OR estado = 'completada')
+                f"""
+                SELECT id, COALESCE(cliente_telefono, cliente), COALESCE(servicio_nombre, servicio), hora_inicio, hora_fin, duracion_total_min, estado, COALESCE(monto, precio, 0), (pagado OR estado = 'completada'), fecha
                 FROM citas
-                WHERE COALESCE(tenant_id, business_id) = %s
-                ORDER BY hora_inicio DESC NULLS LAST, id DESC
-                LIMIT 20;
+                WHERE {cond_citas}
+                ORDER BY id DESC
+                LIMIT 25;
                 """,
-                (tenant_id,),
+                p_citas,
             )
             citas = [
                 {
                     "id": r[0],
                     "telefono": r[1],
                     "servicio": r[2],
-                    "inicio": r[3].strftime("%Y-%m-%d %H:%M") if r[3] else "",
+                    "inicio": r[3].strftime("%Y-%m-%d %H:%M") if r[3] else (str(r[9]) if r[9] else ""),
                     "fin": r[4].strftime("%H:%M") if r[4] else "",
                     "duracion": r[5] or 30,
                     "estado": r[6],
