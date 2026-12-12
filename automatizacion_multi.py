@@ -78,6 +78,17 @@ def _params_cuenta(cur, tabla: str, tenant_id: int) -> tuple:
     return ()
 
 
+def _resolver_business_id_valido(cur, cols_citas: set, tenant_id: int):
+    if "business_id" not in cols_citas:
+        return None
+    if not _cols_tabla(cur, "businesses"):
+        return None
+    cur.execute("SELECT 1 FROM businesses WHERE id = %s;", (tenant_id,))
+    if cur.fetchone():
+        return tenant_id
+    return None
+
+
 def inicializar_esquema_multi():
     conn = get_db_connection()
     try:
@@ -134,9 +145,17 @@ def inicializar_esquema_multi():
                     cur.execute(ddl)
 
                 cols_citas = _cols_tabla(cur, "citas")
+                cols_biz = _cols_tabla(cur, "businesses")
                 if "business_id" in cols_citas:
                     cur.execute("UPDATE citas SET tenant_id = business_id WHERE tenant_id IS NULL AND business_id IS NOT NULL;")
-                    cur.execute("UPDATE citas SET business_id = tenant_id WHERE business_id IS NULL AND tenant_id IS NOT NULL;")
+                    if cols_biz:
+                        cur.execute("""
+                            UPDATE citas c
+                            SET business_id = c.tenant_id
+                            WHERE c.business_id IS NULL
+                              AND c.tenant_id IS NOT NULL
+                              AND EXISTS (SELECT 1 FROM businesses b WHERE b.id = c.tenant_id);
+                        """)
                 if "cliente" in cols_citas:
                     cur.execute("UPDATE citas SET cliente_telefono = cliente WHERE cliente_telefono IS NULL AND cliente IS NOT NULL;")
                 if "servicio" in cols_citas:
@@ -173,7 +192,6 @@ def inicializar_esquema_multi():
                     );
                 """)
 
-                cols_biz = _cols_tabla(cur, "businesses")
                 if cols_biz:
                     expr_nombre = "COALESCE(NULLIF(name, ''), 'Cuenta ' || id)"
                     if "name" in cols_biz and "nombre" in cols_biz:
@@ -634,6 +652,7 @@ def procesar_mensaje_whatsapp(telefono: str, cuerpo_mensaje: str) -> str:
                     fecha_txt = f"{dia_sel.get('etiqueta')} {hora_sel['hora']}"
 
                     cols_citas = _cols_tabla(cur, "citas")
+                    biz_val = _resolver_business_id_valido(cur, cols_citas, tenant_id)
                     if "business_id" in cols_citas:
                         cur.execute(
                             """
@@ -647,7 +666,7 @@ def procesar_mensaje_whatsapp(telefono: str, cuerpo_mensaje: str) -> str:
                             """,
                             (
                                 tenant_id,
-                                tenant_id,
+                                biz_val,
                                 telefono,
                                 telefono,
                                 srv_nombre,
