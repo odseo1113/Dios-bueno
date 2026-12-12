@@ -20,6 +20,7 @@ DIAS_ES = ["Lun", "Mar", "Mié", "Jue", "Vie", "Sáb", "Dom"]
 
 UMBRAL_MARGEN_SMS = 1800
 TOPE_MENSUAL_SMS = 2000
+IDS_NICHOS_CONSERVAR = (1, 4, 6)
 
 
 def get_db_connection():
@@ -301,6 +302,48 @@ def _poblar_datos_base_nicho(cur, tid: int, tnombre: str, tnicho: str):
             )
 
 
+def _limpiar_nichos_fuera_de_lista(cur, ids_permitidos: tuple):
+    if not ids_permitidos:
+        return
+    cur.execute("SELECT COUNT(*) FROM tenants WHERE id IN %s;", (ids_permitidos,))
+    if int(cur.fetchone()[0] or 0) <= 0:
+        return
+
+    if _cols_tabla(cur, "sesiones_chat"):
+        cur.execute("DELETE FROM sesiones_chat WHERE tenant_id IS NULL OR tenant_id NOT IN %s;", (ids_permitidos,))
+    if _cols_tabla(cur, "uso_mensajes_whatsapp"):
+        cur.execute("DELETE FROM uso_mensajes_whatsapp WHERE tenant_id IS NULL OR tenant_id NOT IN %s;", (ids_permitidos,))
+    if _cols_tabla(cur, "pqrs_casos"):
+        cur.execute("DELETE FROM pqrs_casos WHERE tenant_id IS NULL OR tenant_id NOT IN %s;", (ids_permitidos,))
+    if _cols_tabla(cur, "citas"):
+        cols_citas = _cols_tabla(cur, "citas")
+        if "tenant_id" in cols_citas and "business_id" in cols_citas:
+            cur.execute(
+                "DELETE FROM citas WHERE (tenant_id IS NULL OR tenant_id NOT IN %s) AND (business_id IS NULL OR business_id NOT IN %s);",
+                (ids_permitidos, ids_permitidos),
+            )
+        elif "tenant_id" in cols_citas:
+            cur.execute("DELETE FROM citas WHERE tenant_id IS NULL OR tenant_id NOT IN %s;", (ids_permitidos,))
+        elif "business_id" in cols_citas:
+            cur.execute("DELETE FROM citas WHERE business_id IS NULL OR business_id NOT IN %s;", (ids_permitidos,))
+    if _cols_tabla(cur, "profesionales"):
+        cur.execute("DELETE FROM profesionales WHERE tenant_id IS NULL OR tenant_id NOT IN %s;", (ids_permitidos,))
+    if _cols_tabla(cur, "servicios"):
+        cols_srv = _cols_tabla(cur, "servicios")
+        if "tenant_id" in cols_srv and "business_id" in cols_srv:
+            cur.execute(
+                "DELETE FROM servicios WHERE (tenant_id IS NULL OR tenant_id NOT IN %s) AND (business_id IS NULL OR business_id NOT IN %s);",
+                (ids_permitidos, ids_permitidos),
+            )
+        elif "tenant_id" in cols_srv:
+            cur.execute("DELETE FROM servicios WHERE tenant_id IS NULL OR tenant_id NOT IN %s;", (ids_permitidos,))
+        elif "business_id" in cols_srv:
+            cur.execute("DELETE FROM servicios WHERE business_id IS NULL OR business_id NOT IN %s;", (ids_permitidos,))
+
+    cur.execute("DELETE FROM tenants WHERE id NOT IN %s;", (ids_permitidos,))
+    _sync_secuencia_tenants(cur)
+
+
 def inicializar_esquema_multi():
     conn = get_db_connection()
     try:
@@ -439,37 +482,7 @@ def inicializar_esquema_multi():
                     );
                 """)
 
-                if cols_biz:
-                    expr_nombre = "COALESCE(NULLIF(name, ''), 'Cuenta ' || id)"
-                    if "name" in cols_biz and "nombre" in cols_biz:
-                        expr_nombre = "COALESCE(NULLIF(name, ''), NULLIF(nombre, ''), 'Cuenta ' || id)"
-                    elif "nombre" in cols_biz:
-                        expr_nombre = "COALESCE(NULLIF(nombre, ''), 'Cuenta ' || id)"
-
-                    cur.execute(f"""
-                        INSERT INTO tenants (id, nombre, tipo_nicho, demo_activo)
-                        SELECT
-                            id,
-                            {expr_nombre},
-                            'general',
-                            FALSE
-                        FROM businesses
-                        ON CONFLICT (id) DO NOTHING;
-                    """)
-
-                _sync_secuencia_tenants(cur)
-
-                cur.execute("""
-                    INSERT INTO tenants (id, nombre, tipo_nicho, demo_activo)
-                    SELECT
-                        COALESCE((SELECT MAX(id) FROM tenants), 0) + 1,
-                        'Cuenta Demo General',
-                        'general',
-                        FALSE
-                    WHERE NOT EXISTS (SELECT 1 FROM tenants);
-                """)
-
-                _sync_secuencia_tenants(cur)
+                _limpiar_nichos_fuera_de_lista(cur, IDS_NICHOS_CONSERVAR)
 
                 cur.execute("SELECT COUNT(*) FROM tenants WHERE demo_activo = TRUE;")
                 if cur.fetchone()[0] == 0:
@@ -710,7 +723,7 @@ def obtener_tenant_activo(cur):
     if fallback:
         return {"id": fallback[0], "nombre": fallback[1], "tipo_nicho": (fallback[2] or "general").lower(), "slug": fallback[3]}
 
-    return {"id": 1, "nombre": "Cuenta Demo General", "tipo_nicho": "general", "slug": "cuenta-demo-general"}
+    return {"id": 1, "nombre": "Peluquería Canina HappyDog", "tipo_nicho": "canino", "slug": "peluqueria-canina-happydog"}
 
 
 def cambiar_tenant_demo(tenant_id_elegido: int):
