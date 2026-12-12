@@ -20,7 +20,6 @@ DIAS_ES = ["Lun", "Mar", "Mié", "Jue", "Vie", "Sáb", "Dom"]
 
 UMBRAL_MARGEN_SMS = 1800
 TOPE_MENSUAL_SMS = 2000
-IDS_NICHOS_CONSERVAR = (1, 4, 6)
 
 
 def get_db_connection():
@@ -302,48 +301,6 @@ def _poblar_datos_base_nicho(cur, tid: int, tnombre: str, tnicho: str):
             )
 
 
-def _limpiar_nichos_fuera_de_lista(cur, ids_permitidos: tuple):
-    if not ids_permitidos:
-        return
-    cur.execute("SELECT COUNT(*) FROM tenants WHERE id IN %s;", (ids_permitidos,))
-    if int(cur.fetchone()[0] or 0) <= 0:
-        return
-
-    if _cols_tabla(cur, "sesiones_chat"):
-        cur.execute("DELETE FROM sesiones_chat WHERE tenant_id IS NULL OR tenant_id NOT IN %s;", (ids_permitidos,))
-    if _cols_tabla(cur, "uso_mensajes_whatsapp"):
-        cur.execute("DELETE FROM uso_mensajes_whatsapp WHERE tenant_id IS NULL OR tenant_id NOT IN %s;", (ids_permitidos,))
-    if _cols_tabla(cur, "pqrs_casos"):
-        cur.execute("DELETE FROM pqrs_casos WHERE tenant_id IS NULL OR tenant_id NOT IN %s;", (ids_permitidos,))
-    if _cols_tabla(cur, "citas"):
-        cols_citas = _cols_tabla(cur, "citas")
-        if "tenant_id" in cols_citas and "business_id" in cols_citas:
-            cur.execute(
-                "DELETE FROM citas WHERE (tenant_id IS NULL OR tenant_id NOT IN %s) AND (business_id IS NULL OR business_id NOT IN %s);",
-                (ids_permitidos, ids_permitidos),
-            )
-        elif "tenant_id" in cols_citas:
-            cur.execute("DELETE FROM citas WHERE tenant_id IS NULL OR tenant_id NOT IN %s;", (ids_permitidos,))
-        elif "business_id" in cols_citas:
-            cur.execute("DELETE FROM citas WHERE business_id IS NULL OR business_id NOT IN %s;", (ids_permitidos,))
-    if _cols_tabla(cur, "profesionales"):
-        cur.execute("DELETE FROM profesionales WHERE tenant_id IS NULL OR tenant_id NOT IN %s;", (ids_permitidos,))
-    if _cols_tabla(cur, "servicios"):
-        cols_srv = _cols_tabla(cur, "servicios")
-        if "tenant_id" in cols_srv and "business_id" in cols_srv:
-            cur.execute(
-                "DELETE FROM servicios WHERE (tenant_id IS NULL OR tenant_id NOT IN %s) AND (business_id IS NULL OR business_id NOT IN %s);",
-                (ids_permitidos, ids_permitidos),
-            )
-        elif "tenant_id" in cols_srv:
-            cur.execute("DELETE FROM servicios WHERE tenant_id IS NULL OR tenant_id NOT IN %s;", (ids_permitidos,))
-        elif "business_id" in cols_srv:
-            cur.execute("DELETE FROM servicios WHERE business_id IS NULL OR business_id NOT IN %s;", (ids_permitidos,))
-
-    cur.execute("DELETE FROM tenants WHERE id NOT IN %s;", (ids_permitidos,))
-    _sync_secuencia_tenants(cur)
-
-
 def inicializar_esquema_multi():
     conn = get_db_connection()
     try:
@@ -482,7 +439,12 @@ def inicializar_esquema_multi():
                     );
                 """)
 
-                _limpiar_nichos_fuera_de_lista(cur, IDS_NICHOS_CONSERVAR)
+                cur.execute("SELECT COUNT(*) FROM tenants;")
+                if cur.fetchone()[0] == 0:
+                    cur.execute("""
+                        INSERT INTO tenants (nombre, tipo_nicho, demo_activo, slug, codigo_acceso)
+                        VALUES ('Peluquería Canina HappyDog', 'canino', TRUE, 'peluqueria-canina-happydog', 'CANINO2026');
+                    """)
 
                 cur.execute("SELECT COUNT(*) FROM tenants WHERE demo_activo = TRUE;")
                 if cur.fetchone()[0] == 0:
@@ -2127,6 +2089,8 @@ def ruta_negocio_independiente(slug: str):
 def ruta_admin_ventas():
     inicializar_esquema_multi()
     error_login = None
+    msg_admin_ok = None
+    msg_admin_err = None
 
     if request.method == "POST" and request.form.get("accion_auth") == "login":
         clave = (request.form.get("clave_admin") or "").strip()
@@ -2182,15 +2146,30 @@ def ruta_admin_ventas():
             marcar_demo = request.form.get("marcar_demo") == "1"
             if nombre_nuevo and not existe_nicho_por_nombre(nombre_nuevo):
                 crear_nicho_independiente(nombre_nuevo, tipo_nuevo, codigo_nuevo, marcar_demo=marcar_demo)
+            return redirect("/admin")
         elif accion == "activar_demo":
             tid_demo = request.form.get("tenant_id")
             if tid_demo:
                 cambiar_tenant_demo(int(tid_demo))
+            return redirect("/admin")
         elif accion == "eliminar_nicho":
             tid_del = request.form.get("tenant_id")
             if tid_del and tid_del.isdigit():
                 eliminar_nicho_admin(int(tid_del))
-        return redirect("/admin")
+            return redirect("/admin")
+        elif accion == "cambiar_clave_nicho":
+            tid_clave = (request.form.get("tenant_id") or "").strip()
+            nueva_clave = (request.form.get("nueva_clave") or "").strip()
+            if tid_clave.isdigit():
+                nicho_obj = obtener_nicho_por_id(int(tid_clave))
+                if not nicho_obj:
+                    msg_admin_err = "El negocio no existe."
+                elif len(nueva_clave) < 4:
+                    msg_admin_err = "La nueva contraseña debe tener al menos 4 caracteres."
+                elif actualizar_contrasena_nicho(int(tid_clave), nueva_clave):
+                    msg_admin_ok = f"Contraseña actualizada para '{nicho_obj['nombre']}' (#{nicho_obj['id']})."
+                else:
+                    msg_admin_err = "No se pudo actualizar la contraseña."
 
     conn = get_db_connection()
     try:
@@ -2236,6 +2215,17 @@ def ruta_admin_ventas():
       </header>
 
       <main class="max-w-5xl mx-auto px-4 py-6 space-y-6">
+        {% if msg_admin_ok %}
+          <div class="bg-emerald-50 border border-emerald-200 text-emerald-800 text-sm rounded-2xl px-4 py-3 font-medium">
+            ✅ {{ msg_admin_ok }}
+          </div>
+        {% endif %}
+        {% if msg_admin_err %}
+          <div class="bg-rose-50 border border-rose-200 text-rose-800 text-sm rounded-2xl px-4 py-3 font-medium">
+            ⚠️ {{ msg_admin_err }}
+          </div>
+        {% endif %}
+
         <section class="bg-white rounded-2xl p-5 shadow-sm border border-slate-200">
           <h2 class="font-bold text-slate-800 mb-3">➕ Crear nuevo nicho independiente para cliente</h2>
           <form method="POST" class="grid grid-cols-1 sm:grid-cols-4 gap-3 items-end">
@@ -2278,53 +2268,66 @@ def ruta_admin_ventas():
           </div>
           <div class="divide-y divide-slate-100">
             {% for n in nichos %}
-            <div class="p-4 flex flex-col md:flex-row md:items-center md:justify-between gap-3">
-              <div class="space-y-1">
-                <div class="flex flex-wrap items-center gap-2">
-                  <span class="font-bold text-slate-900">{{ n.nombre }}</span>
-                  <span class="text-xs px-2 py-0.5 rounded-full bg-slate-100 text-slate-600">#{{ n.id }} · {{ n.tipo_nicho }}</span>
-                  {% if n.demo_activo %}
-                    <span class="text-xs px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-700 font-semibold">Demo activa</span>
-                  {% endif %}
-                  {% if n.uso_sms.estado == 'tope_superado' %}
-                    <span class="text-xs px-2 py-0.5 rounded-full bg-rose-100 text-rose-700 font-semibold">
-                      {{ n.uso_sms.total }}/2.000 msg · Excedente {{ n.uso_sms.excedentes }}
-                    </span>
-                  {% elif n.uso_sms.estado == 'margen_alerta' %}
-                    <span class="text-xs px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 font-semibold">
-                      {{ n.uso_sms.total }}/2.000 msg · Margen 1.800
-                    </span>
-                  {% else %}
-                    <span class="text-xs px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 font-semibold">
-                      {{ n.uso_sms.total }}/2.000 msg
-                    </span>
-                  {% endif %}
+            <div class="p-4 flex flex-col gap-3">
+              <div class="flex flex-col md:flex-row md:items-center md:justify-between gap-3">
+                <div class="space-y-1">
+                  <div class="flex flex-wrap items-center gap-2">
+                    <span class="font-bold text-slate-900">{{ n.nombre }}</span>
+                    <span class="text-xs px-2 py-0.5 rounded-full bg-slate-100 text-slate-600">#{{ n.id }} · {{ n.tipo_nicho }}</span>
+                    {% if n.demo_activo %}
+                      <span class="text-xs px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-700 font-semibold">Demo activa</span>
+                    {% endif %}
+                    {% if n.uso_sms.estado == 'tope_superado' %}
+                      <span class="text-xs px-2 py-0.5 rounded-full bg-rose-100 text-rose-700 font-semibold">
+                        {{ n.uso_sms.total }}/2.000 msg · Excedente {{ n.uso_sms.excedentes }}
+                      </span>
+                    {% elif n.uso_sms.estado == 'margen_alerta' %}
+                      <span class="text-xs px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 font-semibold">
+                        {{ n.uso_sms.total }}/2.000 msg · Margen 1.800
+                      </span>
+                    {% else %}
+                      <span class="text-xs px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 font-semibold">
+                        {{ n.uso_sms.total }}/2.000 msg
+                      </span>
+                    {% endif %}
+                  </div>
+                  <p class="text-xs text-slate-600">
+                    Usuario / Negocio: <span class="font-semibold text-slate-800">{{ n.nombre }}</span>
+                    · Contraseña actual: <span class="font-mono bg-slate-100 px-2 py-0.5 rounded text-slate-800">{{ n.codigo_acceso }}</span>
+                    · Mes {{ n.uso_sms.periodo_mes }} (In: {{ n.uso_sms.entrantes }} / Out: {{ n.uso_sms.salientes }})
+                  </p>
                 </div>
-                <p class="text-xs text-slate-600">
-                  Usuario / Negocio: <span class="font-semibold text-slate-800">{{ n.nombre }}</span>
-                  · Contraseña: <span class="font-mono bg-slate-100 px-2 py-0.5 rounded text-slate-800">{{ n.codigo_acceso }}</span>
-                  · Mes {{ n.uso_sms.periodo_mes }} (In: {{ n.uso_sms.entrantes }} / Out: {{ n.uso_sms.salientes }})
-                </p>
+                <div class="flex flex-wrap items-center gap-2">
+                  <a href="/negocio" class="text-xs bg-indigo-600 hover:bg-indigo-700 text-white px-3 py-1.5 rounded-lg font-medium transition">
+                    Probar ingreso
+                  </a>
+                  <form method="POST">
+                    <input type="hidden" name="accion" value="activar_demo">
+                    <input type="hidden" name="tenant_id" value="{{ n.id }}">
+                    <button type="submit" class="text-xs bg-slate-200 hover:bg-slate-300 text-slate-800 px-3 py-1.5 rounded-lg font-medium transition">
+                      Usar como demo
+                    </button>
+                  </form>
+                  <form method="POST">
+                    <input type="hidden" name="accion" value="eliminar_nicho">
+                    <input type="hidden" name="tenant_id" value="{{ n.id }}">
+                    <button type="submit" class="text-xs bg-rose-100 hover:bg-rose-600 hover:text-white text-rose-700 px-3 py-1.5 rounded-lg font-medium transition">
+                      Eliminar
+                    </button>
+                  </form>
+                </div>
               </div>
-              <div class="flex flex-wrap items-center gap-2">
-                <a href="/negocio" class="text-xs bg-indigo-600 hover:bg-indigo-700 text-white px-3 py-1.5 rounded-lg font-medium transition">
-                  Probar ingreso
-                </a>
-                <form method="POST">
-                  <input type="hidden" name="accion" value="activar_demo">
-                  <input type="hidden" name="tenant_id" value="{{ n.id }}">
-                  <button type="submit" class="text-xs bg-slate-200 hover:bg-slate-300 text-slate-800 px-3 py-1.5 rounded-lg font-medium transition">
-                    Usar como demo
-                  </button>
-                </form>
-                <form method="POST">
-                  <input type="hidden" name="accion" value="eliminar_nicho">
-                  <input type="hidden" name="tenant_id" value="{{ n.id }}">
-                  <button type="submit" class="text-xs bg-rose-100 hover:bg-rose-600 hover:text-white text-rose-700 px-3 py-1.5 rounded-lg font-medium transition">
-                    Eliminar
-                  </button>
-                </form>
-              </div>
+
+              <form method="POST" class="flex flex-col sm:flex-row sm:items-center gap-2 bg-slate-50 border border-slate-200/80 rounded-xl p-2.5">
+                <input type="hidden" name="accion" value="cambiar_clave_nicho">
+                <input type="hidden" name="tenant_id" value="{{ n.id }}">
+                <label class="text-xs font-semibold text-slate-600 shrink-0">🔑 Nueva clave para {{ n.nombre }}:</label>
+                <input type="text" name="nueva_clave" minlength="4" required placeholder="Escribe nueva contraseña"
+                  class="flex-1 bg-white border border-slate-300 rounded-lg px-3 py-1.5 text-xs text-slate-900 focus:outline-none focus:border-indigo-500">
+                <button type="submit" class="text-xs bg-slate-900 hover:bg-indigo-600 text-white px-3.5 py-1.5 rounded-lg font-semibold transition shrink-0">
+                  Cambiar clave
+                </button>
+              </form>
             </div>
             {% endfor %}
           </div>
@@ -2333,7 +2336,16 @@ def ruta_admin_ventas():
     </body>
     </html>
     """
-    return _sin_cache(make_response(render_template_string(admin_html, nichos=nichos)))
+    return _sin_cache(
+        make_response(
+            render_template_string(
+                admin_html,
+                nichos=nichos,
+                msg_admin_ok=msg_admin_ok,
+                msg_admin_err=msg_admin_err,
+            )
+        )
+    )
 
 
 @multi_bp.route("/admin/cambiar-demo", methods=["POST"])
