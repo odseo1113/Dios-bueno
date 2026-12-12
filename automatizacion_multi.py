@@ -37,6 +37,13 @@ def _admin_key_esperada() -> str:
     return os.environ.get("ADMIN_KEY") or "admin-demo-2026"
 
 
+def _sin_cache(resp):
+    resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+    resp.headers["Pragma"] = "no-cache"
+    resp.headers["Expires"] = "0"
+    return resp
+
+
 def _normalizar_nombre(texto: str) -> str:
     s = (texto or "").strip().lower()
     s = unicodedata.normalize("NFKD", s)
@@ -149,6 +156,19 @@ def _resolver_business_id_valido(cur, cols_citas: set, tenant_id: int):
     if cur.fetchone():
         return tenant_id
     return None
+
+
+def _siguiente_numero_turno(cur, tenant_id: int) -> int:
+    cond_citas = _condicion_cuenta(cur, "citas")
+    cur.execute(
+        f"""
+        SELECT COALESCE(MAX(numero_turno), 0) + 1
+        FROM citas
+        WHERE {cond_citas};
+        """,
+        _params_cuenta(cur, "citas", tenant_id),
+    )
+    return int(cur.fetchone()[0] or 1)
 
 
 def _periodo_actual_str() -> str:
@@ -339,6 +359,7 @@ def inicializar_esquema_multi():
 
                 for ddl in [
                     "ALTER TABLE citas ADD COLUMN IF NOT EXISTS tenant_id INTEGER;",
+                    "ALTER TABLE citas ADD COLUMN IF NOT EXISTS numero_turno INTEGER;",
                     "ALTER TABLE citas ADD COLUMN IF NOT EXISTS cliente_telefono VARCHAR(50);",
                     "ALTER TABLE citas ADD COLUMN IF NOT EXISTS servicio_nombre TEXT;",
                     "ALTER TABLE citas ADD COLUMN IF NOT EXISTS hora_inicio TIMESTAMP;",
@@ -376,6 +397,23 @@ def inicializar_esquema_multi():
                 if "precio" in cols_citas:
                     cur.execute("UPDATE citas SET monto = COALESCE(precio, 0) WHERE monto = 0 AND precio IS NOT NULL AND precio > 0;")
                 cur.execute("UPDATE citas SET pagado = TRUE WHERE estado = 'completada' AND pagado = FALSE;")
+
+                cur.execute("""
+                    WITH enumeradas AS (
+                        SELECT
+                            id,
+                            ROW_NUMBER() OVER (
+                                PARTITION BY COALESCE(tenant_id, 0)
+                                ORDER BY id ASC
+                            ) AS seq_nicho
+                        FROM citas
+                    )
+                    UPDATE citas c
+                    SET numero_turno = e.seq_nicho
+                    FROM enumeradas e
+                    WHERE c.id = e.id
+                      AND (c.numero_turno IS NULL OR c.numero_turno != e.seq_nicho);
+                """)
 
                 cur.execute("""
                     CREATE TABLE IF NOT EXISTS sesiones_chat (
@@ -495,6 +533,40 @@ def crear_nicho_independiente(nombre: str, tipo_nicho: str = "general", codigo_a
                 _sync_secuencia_tenants(cur)
                 _poblar_datos_base_nicho(cur, nuevo_id, nombre.strip(), (tipo_nicho or "general").strip().lower())
                 return {"id": nuevo_id, "nombre": nombre.strip(), "slug": slug_final, "codigo_acceso": codigo_limpio}
+    finally:
+        conn.close()
+
+
+def eliminar_nicho_admin(tenant_id: int) -> tuple[bool, str]:
+    conn = get_db_connection()
+    try:
+        with conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT COUNT(*) FROM tenants;")
+                if int(cur.fetchone()[0] or 0) <= 1:
+                    return False, "No puedes eliminar el único negocio registrado."
+
+                cur.execute("SELECT nombre, demo_activo FROM tenants WHERE id = %s;", (int(tenant_id),))
+                row = cur.fetchone()
+                if not row:
+                    return False, "El negocio ya no existe."
+                nombre_t, era_demo = row[0], bool(row[1])
+
+                cur.execute("DELETE FROM sesiones_chat WHERE tenant_id = %s;", (int(tenant_id),))
+                cur.execute("DELETE FROM uso_mensajes_whatsapp WHERE tenant_id = %s;", (int(tenant_id),))
+                cur.execute("DELETE FROM pqrs_casos WHERE tenant_id = %s;", (int(tenant_id),))
+                cur.execute("DELETE FROM citas WHERE tenant_id = %s;", (int(tenant_id),))
+                cur.execute("DELETE FROM profesionales WHERE tenant_id = %s;", (int(tenant_id),))
+                cur.execute("DELETE FROM servicios WHERE tenant_id = %s;", (int(tenant_id),))
+                cur.execute("DELETE FROM tenants WHERE id = %s;", (int(tenant_id),))
+
+                if era_demo:
+                    cur.execute("""
+                        UPDATE tenants SET demo_activo = TRUE
+                        WHERE id = (SELECT id FROM tenants ORDER BY id ASC LIMIT 1);
+                    """)
+                _sync_secuencia_tenants(cur)
+                return True, f"Negocio '{nombre_t}' (#{tenant_id}) eliminado."
     finally:
         conn.close()
 
@@ -964,6 +1036,7 @@ def _generar_respuesta_bot(cur, tenant: dict, telefono: str, texto: str, cmd: st
         monto = float(servicio.get("precio") or 0)
         srv_nombre = servicio.get("nombre", "Atención")
         fecha_txt = f"{dia_sel.get('etiqueta')} {hora_sel['hora']}"
+        numero_turno = _siguiente_numero_turno(cur, tenant_id)
 
         cols_citas = _cols_tabla(cur, "citas")
         biz_val = _resolver_business_id_valido(cur, cols_citas, tenant_id)
@@ -971,16 +1044,17 @@ def _generar_respuesta_bot(cur, tenant: dict, telefono: str, texto: str, cmd: st
             cur.execute(
                 """
                 INSERT INTO citas (
-                    tenant_id, business_id, cliente, cliente_telefono, servicio, servicio_nombre,
+                    tenant_id, business_id, numero_turno, cliente, cliente_telefono, servicio, servicio_nombre,
                     precio, fecha, duracion_total_min, hora_inicio, hora_fin,
                     profesional_id, estado, monto, pagado
                 )
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'agendada', %s, FALSE)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'agendada', %s, FALSE)
                 RETURNING id;
                 """,
                 (
                     tenant_id,
                     biz_val,
+                    numero_turno,
                     telefono,
                     telefono,
                     srv_nombre,
@@ -998,15 +1072,16 @@ def _generar_respuesta_bot(cur, tenant: dict, telefono: str, texto: str, cmd: st
             cur.execute(
                 """
                 INSERT INTO citas (
-                    tenant_id, cliente, cliente_telefono, servicio, servicio_nombre,
+                    tenant_id, numero_turno, cliente, cliente_telefono, servicio, servicio_nombre,
                     precio, fecha, duracion_total_min, hora_inicio, hora_fin,
                     profesional_id, estado, monto, pagado
                 )
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'agendada', %s, FALSE)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'agendada', %s, FALSE)
                 RETURNING id;
                 """,
                 (
                     tenant_id,
+                    numero_turno,
                     telefono,
                     telefono,
                     srv_nombre,
@@ -1020,11 +1095,11 @@ def _generar_respuesta_bot(cur, tenant: dict, telefono: str, texto: str, cmd: st
                     monto,
                 ),
             )
-        cita_id = cur.fetchone()[0]
+        cur.fetchone()
         _guardar_sesion(cur, telefono, tenant_id, "menu", {})
 
         return (
-            f"✅ *¡Registro #{cita_id} confirmado!*\n"
+            f"✅ *¡Turno #{numero_turno} confirmado en {tenant['nombre']}!*\n"
             f"• *Servicio / Trámite:* {srv_nombre} ({_formatear_duracion(dur_min)})\n"
             f"• *Fecha:* {dia_sel.get('etiqueta')}\n"
             f"• *Horario:* {hora_sel['hora']} - {hora_sel['hora_fin']}\n"
@@ -1094,12 +1169,12 @@ def _ver_citas_activas(cur, telefono: str, tenant_id: int) -> str:
     cond_citas = _condicion_cuenta(cur, "citas")
     cur.execute(
         f"""
-        SELECT id, COALESCE(servicio_nombre, servicio), hora_inicio, hora_fin, estado
+        SELECT COALESCE(numero_turno, id), COALESCE(servicio_nombre, servicio), hora_inicio, hora_fin, estado
         FROM citas
         WHERE {cond_citas}
           AND COALESCE(cliente_telefono, cliente) = %s
           AND estado NOT IN ('cancelada', 'no_asistio')
-        ORDER BY id DESC
+        ORDER BY COALESCE(numero_turno, id) DESC
         LIMIT 5;
         """,
         _params_cuenta(cur, "citas", tenant_id) + (telefono,),
@@ -1107,11 +1182,11 @@ def _ver_citas_activas(cur, telefono: str, tenant_id: int) -> str:
     rows = cur.fetchall()
     if not rows:
         return "No tienes turnos o reservas activas en este momento. Escribe *1* para agendar."
-    lineas = ["📌 *Tus registros activos:*\n"]
-    for cid, serv, h_ini, h_fin, est in rows:
+    lineas = ["📌 *Tus turnos activos:*\n"]
+    for n_turno, serv, h_ini, h_fin, est in rows:
         fin_str = h_fin.strftime("%H:%M") if h_fin else ""
         ini_str = h_ini.strftime("%Y-%m-%d %H:%M") if h_ini else ""
-        lineas.append(f"• *#{cid}* {serv} — {ini_str}{' - ' + fin_str if fin_str else ''} ({est})")
+        lineas.append(f"• *Turno #{n_turno}* {serv} — {ini_str}{' - ' + fin_str if fin_str else ''} ({est})")
     return "\n".join(lineas)
 
 
@@ -1139,12 +1214,12 @@ def _cancelar_ultima_cita(cur, telefono: str, tenant_id: int) -> str:
     cond_citas = _condicion_cuenta(cur, "citas")
     cur.execute(
         f"""
-        SELECT id, COALESCE(servicio_nombre, servicio), hora_inicio, hora_fin
+        SELECT id, COALESCE(numero_turno, id), COALESCE(servicio_nombre, servicio), hora_inicio, hora_fin
         FROM citas
         WHERE {cond_citas}
           AND COALESCE(cliente_telefono, cliente) = %s
           AND estado NOT IN ('cancelada', 'no_asistio')
-        ORDER BY id DESC
+        ORDER BY COALESCE(numero_turno, id) DESC, id DESC
         LIMIT 1;
         """,
         _params_cuenta(cur, "citas", tenant_id) + (telefono,),
@@ -1153,7 +1228,7 @@ def _cancelar_ultima_cita(cur, telefono: str, tenant_id: int) -> str:
     if not row:
         return "No encontré un turno o reserva activa para cancelar. Escribe *MENU* para volver."
 
-    cita_id, serv, h_ini, h_fin = row
+    cita_id, n_turno, serv, h_ini, h_fin = row
     cur.execute(
         f"""
         UPDATE citas
@@ -1167,7 +1242,7 @@ def _cancelar_ultima_cita(cur, telefono: str, tenant_id: int) -> str:
     _guardar_sesion(cur, telefono, tenant_id, "menu", {})
     rango_txt = (h_ini.strftime("%Y-%m-%d %H:%M") if h_ini else "") + (f" - {h_fin.strftime('%H:%M')}" if h_fin else "")
     return (
-        f"❌ *Registro #{cita_id} cancelado*\n"
+        f"❌ *Turno #{n_turno} cancelado*\n"
         f"El espacio de *{serv}* ({rango_txt}) fue cancelado y liberado automáticamente."
     )
 
@@ -1368,10 +1443,10 @@ def obtener_datos_panel(tenant_id: int):
 
             cur.execute(
                 f"""
-                SELECT id, COALESCE(cliente_telefono, cliente), COALESCE(servicio_nombre, servicio), hora_inicio, hora_fin, duracion_total_min, estado, reflejado_en_chat
+                SELECT id, COALESCE(numero_turno, id), COALESCE(cliente_telefono, cliente), COALESCE(servicio_nombre, servicio), hora_inicio, hora_fin, duracion_total_min, estado, reflejado_en_chat
                 FROM citas
                 WHERE {cond_citas} AND estado = 'cancelada' AND alerta_cancelacion = TRUE
-                ORDER BY id DESC
+                ORDER BY COALESCE(numero_turno, id) DESC, id DESC
                 LIMIT 10;
                 """,
                 p_citas,
@@ -1379,13 +1454,14 @@ def obtener_datos_panel(tenant_id: int):
             alertas = [
                 {
                     "id": r[0],
-                    "telefono": r[1],
-                    "servicio": r[2],
-                    "inicio": r[3].strftime("%Y-%m-%d %H:%M") if r[3] else "",
-                    "fin": r[4].strftime("%H:%M") if r[4] else "",
-                    "duracion": r[5] or 30,
-                    "estado": r[6],
-                    "en_chat": bool(r[7]),
+                    "numero_turno": r[1],
+                    "telefono": r[2],
+                    "servicio": r[3],
+                    "inicio": r[4].strftime("%Y-%m-%d %H:%M") if r[4] else "",
+                    "fin": r[5].strftime("%H:%M") if r[5] else "",
+                    "duracion": r[6] or 30,
+                    "estado": r[7],
+                    "en_chat": bool(r[8]),
                 }
                 for r in cur.fetchall()
             ]
@@ -1393,33 +1469,34 @@ def obtener_datos_panel(tenant_id: int):
             sel_fecha = ", fecha" if tiene_fecha else ""
             cur.execute(
                 f"""
-                SELECT id, COALESCE(cliente_telefono, cliente), COALESCE(servicio_nombre, servicio), hora_inicio, hora_fin, duracion_total_min, estado, COALESCE(monto, precio, 0), (pagado OR estado = 'completada'){sel_fecha}
+                SELECT id, COALESCE(numero_turno, id), COALESCE(cliente_telefono, cliente), COALESCE(servicio_nombre, servicio), hora_inicio, hora_fin, duracion_total_min, estado, COALESCE(monto, precio, 0), (pagado OR estado = 'completada'){sel_fecha}
                 FROM citas
                 WHERE {cond_citas}
-                ORDER BY id DESC
+                ORDER BY COALESCE(numero_turno, id) DESC, id DESC
                 LIMIT 25;
                 """,
                 p_citas,
             )
             citas = []
             for r in cur.fetchall():
-                if r[3]:
-                    inicio_txt = r[3].strftime("%Y-%m-%d %H:%M")
-                elif tiene_fecha and len(r) > 9 and r[9]:
-                    inicio_txt = str(r[9])
+                if r[4]:
+                    inicio_txt = r[4].strftime("%Y-%m-%d %H:%M")
+                elif tiene_fecha and len(r) > 10 and r[10]:
+                    inicio_txt = str(r[10])
                 else:
                     inicio_txt = ""
 
                 citas.append({
                     "id": r[0],
-                    "telefono": r[1],
-                    "servicio": r[2],
+                    "numero_turno": r[1],
+                    "telefono": r[2],
+                    "servicio": r[3],
                     "inicio": inicio_txt,
-                    "fin": r[4].strftime("%H:%M") if r[4] else "",
-                    "duracion": r[5] or 30,
-                    "estado": r[6],
-                    "monto": float(r[7] or 0),
-                    "pagado": bool(r[8]),
+                    "fin": r[5].strftime("%H:%M") if r[5] else "",
+                    "duracion": r[6] or 30,
+                    "estado": r[7],
+                    "monto": float(r[8] or 0),
+                    "pagado": bool(r[9]),
                 })
 
             return {
@@ -1468,23 +1545,31 @@ def _renderizar_crm_nicho(
           </div>
 
           {% if modo_demo_selector %}
-          <form action="/admin/cambiar-demo" method="POST" class="flex items-center gap-2">
-            <select name="tenant_id" class="bg-slate-800/90 text-white text-sm rounded-xl px-3 py-2 border border-slate-700 focus:outline-none focus:border-emerald-400">
-              {% for t in datos.tenants %}
-                <option value="{{ t.id }}" {% if t.id == tenant.id %}selected{% endif %}>
-                  {{ t.nombre }} (#{{ t.id }})
-                </option>
-              {% endfor %}
-            </select>
-            <button type="submit" class="bg-emerald-400 hover:bg-emerald-300 text-slate-950 font-semibold text-sm px-4 py-2 rounded-xl transition">
-              Cambiar
-            </button>
-          </form>
+          <div class="flex flex-wrap items-center gap-2">
+            <form action="/admin/cambiar-demo" method="POST" class="flex items-center gap-2">
+              <select name="tenant_id" class="bg-slate-800/90 text-white text-sm rounded-xl px-3 py-2 border border-slate-700 focus:outline-none focus:border-emerald-400">
+                {% for t in datos.tenants %}
+                  <option value="{{ t.id }}" {% if t.id == tenant.id %}selected{% endif %}>
+                    {{ t.nombre }} (#{{ t.id }})
+                  </option>
+                {% endfor %}
+              </select>
+              <button type="submit" class="bg-emerald-400 hover:bg-emerald-300 text-slate-950 font-semibold text-sm px-4 py-2 rounded-xl transition">
+                Cambiar
+              </button>
+            </form>
+            <a href="/panel-demo" class="bg-white/10 hover:bg-white/20 text-white text-xs font-semibold px-3 py-2 rounded-xl transition">
+              ↻ Actualizar
+            </a>
+          </div>
           {% else %}
           <div class="flex items-center gap-2">
             <span class="text-xs text-slate-300 bg-white/10 px-3 py-1.5 rounded-xl border border-white/10">
               Historial protegido · {{ tenant.nombre }}
             </span>
+            <a href="/negocio" class="bg-white/10 hover:bg-white/20 text-white text-xs font-semibold px-3 py-1.5 rounded-xl transition">
+              ↻ Actualizar
+            </a>
           </div>
           {% endif %}
         </div>
@@ -1573,7 +1658,7 @@ def _renderizar_crm_nicho(
             <h2 class="text-sm font-bold text-rose-800">🔔 Alertas de cancelación recientes</h2>
             <form action="/admin/cita-accion" method="POST">
               <input type="hidden" name="tenant_id" value="{{ tenant.id }}">
-              <input type="hidden" name="slug" value="{{ tenant.slug or '' }}">
+              <input type="hidden" name="origen" value="{{ 'demo' if modo_demo_selector else 'negocio' }}">
               <input type="hidden" name="cita_id" value="0">
               <input type="hidden" name="accion" value="limpiar_alertas">
               <button type="submit" class="text-xs bg-rose-600 hover:bg-rose-700 text-white px-3 py-1 rounded-lg font-medium transition">Marcar vistas</button>
@@ -1583,7 +1668,7 @@ def _renderizar_crm_nicho(
             {% for a in datos.alertas_cancelacion %}
             <div class="bg-white/90 rounded-xl px-3 py-2 flex flex-wrap items-center justify-between text-xs border border-rose-100">
               <div>
-                <span class="font-bold text-rose-700">#{{ a.id }}</span> ·
+                <span class="font-bold text-rose-700">Turno #{{ a.numero_turno }}</span> ·
                 <span class="font-semibold">{{ a.servicio }}</span> ({{ a.duracion }} min) ·
                 <span class="text-slate-600">{{ a.inicio }}</span>
               </div>
@@ -1599,14 +1684,14 @@ def _renderizar_crm_nicho(
         <section class="bg-white rounded-2xl shadow-sm border border-slate-200/80 overflow-hidden">
           <div class="px-5 py-4 border-b border-slate-100 flex items-center justify-between">
             <h2 class="font-bold text-slate-800">📅 Agenda, Turnos y Reservas</h2>
-            <span class="text-xs text-slate-400">Registros históricos no eliminables</span>
+            <span class="text-xs text-slate-400">Secuencia independiente de {{ tenant.nombre }}</span>
           </div>
           <div class="divide-y divide-slate-100">
             {% for c in datos.citas %}
             <div class="p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 hover:bg-slate-50 transition">
               <div class="space-y-1">
                 <div class="flex flex-wrap items-center gap-2">
-                  <span class="text-xs font-bold text-slate-400">#{{ c.id }}</span>
+                  <span class="text-xs font-bold text-slate-500">Turno #{{ c.numero_turno }}</span>
                   <span class="font-bold text-slate-900">{{ c.servicio }}</span>
                   <span class="text-xs px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 font-semibold">{{ c.duracion }} min</span>
                   {% if c.estado == 'cancelada' %}
@@ -1624,7 +1709,7 @@ def _renderizar_crm_nicho(
                 {% if not c.pagado %}
                 <form action="/admin/cita-accion" method="POST">
                   <input type="hidden" name="tenant_id" value="{{ tenant.id }}">
-                  <input type="hidden" name="slug" value="{{ tenant.slug or '' }}">
+                  <input type="hidden" name="origen" value="{{ 'demo' if modo_demo_selector else 'negocio' }}">
                   <input type="hidden" name="cita_id" value="{{ c.id }}">
                   <input type="hidden" name="accion" value="pagar">
                   <button type="submit" class="text-xs bg-emerald-600 hover:bg-emerald-700 text-white px-3 py-1.5 rounded-lg font-medium transition">Cobrar</button>
@@ -1632,7 +1717,7 @@ def _renderizar_crm_nicho(
                 {% endif %}
                 <form action="/admin/cita-accion" method="POST">
                   <input type="hidden" name="tenant_id" value="{{ tenant.id }}">
-                  <input type="hidden" name="slug" value="{{ tenant.slug or '' }}">
+                  <input type="hidden" name="origen" value="{{ 'demo' if modo_demo_selector else 'negocio' }}">
                   <input type="hidden" name="cita_id" value="{{ c.id }}">
                   <input type="hidden" name="accion" value="cancelar">
                   <button type="submit" class="text-xs bg-slate-200 hover:bg-rose-600 hover:text-white text-slate-700 px-3 py-1.5 rounded-lg font-medium transition">Cancelar</button>
@@ -1675,7 +1760,6 @@ def _renderizar_crm_nicho(
           </div>
           <form action="/negocio/cambiar-clave" method="POST" class="grid grid-cols-1 sm:grid-cols-4 gap-3 items-end">
             <input type="hidden" name="tenant_id" value="{{ tenant.id }}">
-            <input type="hidden" name="slug" value="{{ tenant.slug or '' }}">
             <div>
               <label class="block text-xs font-semibold text-slate-600 mb-1">Contraseña actual</label>
               <input type="password" name="clave_actual" required
@@ -1732,19 +1816,31 @@ def _renderizar_crm_nicho(
           },
           options: { responsive: true, maintainAspectRatio: false, scales: { y: { beginAtZero: true } } }
         });
+
+        setInterval(() => {
+          const el = document.activeElement;
+          const escribiendo = el && (el.tagName === 'INPUT' || el.tagName === 'SELECT' || el.tagName === 'TEXTAREA');
+          if (!escribiendo && !document.hidden) {
+            window.location.href = "{{ '/panel-demo' if modo_demo_selector else '/negocio' }}";
+          }
+        }, 12000);
       </script>
     </body>
     </html>
     """
-    return render_template_string(
-        html,
-        tenant=tenant,
-        datos=datos,
-        bi=bi,
-        pqrs_lista=pqrs_lista,
-        modo_demo_selector=modo_demo_selector,
-        msg_clave_ok=msg_clave_ok,
-        msg_clave_err=msg_clave_err,
+    return _sin_cache(
+        make_response(
+            render_template_string(
+                html,
+                tenant=tenant,
+                datos=datos,
+                bi=bi,
+                pqrs_lista=pqrs_lista,
+                modo_demo_selector=modo_demo_selector,
+                msg_clave_ok=msg_clave_ok,
+                msg_clave_err=msg_clave_err,
+            )
+        )
     )
 
 
@@ -1832,7 +1928,11 @@ def _renderizar_tarjeta_acceso_negocio(error_msg: str = None, modo_registro: boo
     </body>
     </html>
     """
-    return render_template_string(html, error_msg=error_msg, modo_registro=modo_registro, info_msg=info_msg)
+    return _sin_cache(
+        make_response(
+            render_template_string(html, error_msg=error_msg, modo_registro=modo_registro, info_msg=info_msg)
+        )
+    )
 
 
 @multi_bp.route("/negocio/cambiar-clave", methods=["POST"])
@@ -1874,16 +1974,14 @@ def ruta_cambiar_clave_negocio():
     datos = obtener_datos_panel(nicho["id"])
     bi = obtener_analitica_bi(nicho["id"])
     pqrs_lista = obtener_pqrs_panel(nicho["id"])
-    resp = make_response(
-        _renderizar_crm_nicho(
-            nicho,
-            datos,
-            bi,
-            pqrs_lista,
-            modo_demo_selector=False,
-            msg_clave_ok=msg_ok,
-            msg_clave_err=msg_err,
-        )
+    resp = _renderizar_crm_nicho(
+        nicho,
+        datos,
+        bi,
+        pqrs_lista,
+        modo_demo_selector=False,
+        msg_clave_ok=msg_ok,
+        msg_clave_err=msg_err,
     )
     if msg_ok:
         resp.set_cookie("nicho_sesion_id", str(nicho["id"]), httponly=True, samesite="Lax", max_age=86400 * 7)
@@ -1916,7 +2014,7 @@ def ruta_acceso_por_nombre_y_clave():
                 datos = obtener_datos_panel(nicho["id"])
                 bi = obtener_analitica_bi(nicho["id"])
                 pqrs_lista = obtener_pqrs_panel(nicho["id"])
-                resp = make_response(_renderizar_crm_nicho(nicho, datos, bi, pqrs_lista, modo_demo_selector=False))
+                resp = _renderizar_crm_nicho(nicho, datos, bi, pqrs_lista, modo_demo_selector=False)
                 resp.set_cookie("nicho_sesion_id", str(nicho["id"]), httponly=True, samesite="Lax", max_age=86400 * 7)
                 resp.set_cookie(f"nicho_auth_{nicho['id']}", _firmar_token_nicho(nicho["id"], nicho["codigo_acceso"]), httponly=True, samesite="Lax", max_age=86400 * 7)
                 return resp
@@ -1926,7 +2024,7 @@ def ruta_acceso_por_nombre_y_clave():
                 datos = obtener_datos_panel(nicho["id"])
                 bi = obtener_analitica_bi(nicho["id"])
                 pqrs_lista = obtener_pqrs_panel(nicho["id"])
-                resp = make_response(_renderizar_crm_nicho(nicho, datos, bi, pqrs_lista, modo_demo_selector=False))
+                resp = _renderizar_crm_nicho(nicho, datos, bi, pqrs_lista, modo_demo_selector=False)
                 resp.set_cookie("nicho_sesion_id", str(nicho["id"]), httponly=True, samesite="Lax", max_age=86400 * 7)
                 resp.set_cookie(f"nicho_auth_{nicho['id']}", _firmar_token_nicho(nicho["id"], nicho["codigo_acceso"]), httponly=True, samesite="Lax", max_age=86400 * 7)
                 return resp
@@ -1953,7 +2051,7 @@ def ruta_negocio_independiente(slug: str):
     inicializar_esquema_multi()
     nicho = obtener_nicho_por_slug(slug)
     if not nicho:
-        return "Negocio no encontrado.", 404
+        return redirect("/negocio")
 
     cookie_name = f"nicho_auth_{nicho['id']}"
     error_msg = None
@@ -1964,7 +2062,7 @@ def ruta_negocio_independiente(slug: str):
             datos = obtener_datos_panel(nicho["id"])
             bi = obtener_analitica_bi(nicho["id"])
             pqrs_lista = obtener_pqrs_panel(nicho["id"])
-            resp = make_response(_renderizar_crm_nicho(nicho, datos, bi, pqrs_lista, modo_demo_selector=False))
+            resp = _renderizar_crm_nicho(nicho, datos, bi, pqrs_lista, modo_demo_selector=False)
             resp.set_cookie("nicho_sesion_id", str(nicho["id"]), httponly=True, samesite="Lax", max_age=86400 * 7)
             resp.set_cookie(cookie_name, _firmar_token_nicho(nicho["id"], nicho["codigo_acceso"]), httponly=True, samesite="Lax", max_age=86400 * 7)
             return resp
@@ -2002,11 +2100,14 @@ def ruta_negocio_independiente(slug: str):
             Entrar al Panel
           </button>
         </form>
+        <div class="pt-1">
+          <a href="/negocio" class="text-sm text-blue-600 hover:underline font-medium">Entrar con usuario y contraseña</a>
+        </div>
       </div>
     </body>
     </html>
     """
-    return render_template_string(login_html, nicho=nicho, error_msg=error_msg)
+    return _sin_cache(make_response(render_template_string(login_html, nicho=nicho, error_msg=error_msg)))
 
 
 @multi_bp.route("/admin", methods=["GET", "POST"])
@@ -2057,7 +2158,7 @@ def ruta_admin_ventas():
         </body>
         </html>
         """
-        return render_template_string(admin_login_html, error_login=error_login)
+        return _sin_cache(make_response(render_template_string(admin_login_html, error_login=error_login)))
 
     if request.method == "POST":
         accion = request.form.get("accion", "")
@@ -2066,12 +2167,16 @@ def ruta_admin_ventas():
             tipo_nuevo = (request.form.get("tipo_nicho") or "general").strip()
             codigo_nuevo = (request.form.get("codigo_acceso") or "").strip()
             marcar_demo = request.form.get("marcar_demo") == "1"
-            if nombre_nuevo:
+            if nombre_nuevo and not existe_nicho_por_nombre(nombre_nuevo):
                 crear_nicho_independiente(nombre_nuevo, tipo_nuevo, codigo_nuevo, marcar_demo=marcar_demo)
         elif accion == "activar_demo":
             tid_demo = request.form.get("tenant_id")
             if tid_demo:
                 cambiar_tenant_demo(int(tid_demo))
+        elif accion == "eliminar_nicho":
+            tid_del = request.form.get("tenant_id")
+            if tid_del and tid_del.isdigit():
+                eliminar_nicho_admin(int(tid_del))
         return redirect("/admin")
 
     conn = get_db_connection()
@@ -2188,7 +2293,7 @@ def ruta_admin_ventas():
                   · Mes {{ n.uso_sms.periodo_mes }} (In: {{ n.uso_sms.entrantes }} / Out: {{ n.uso_sms.salientes }})
                 </p>
               </div>
-              <div class="flex items-center gap-2">
+              <div class="flex flex-wrap items-center gap-2">
                 <a href="/negocio" class="text-xs bg-indigo-600 hover:bg-indigo-700 text-white px-3 py-1.5 rounded-lg font-medium transition">
                   Probar ingreso
                 </a>
@@ -2197,6 +2302,13 @@ def ruta_admin_ventas():
                   <input type="hidden" name="tenant_id" value="{{ n.id }}">
                   <button type="submit" class="text-xs bg-slate-200 hover:bg-slate-300 text-slate-800 px-3 py-1.5 rounded-lg font-medium transition">
                     Usar como demo
+                  </button>
+                </form>
+                <form method="POST">
+                  <input type="hidden" name="accion" value="eliminar_nicho">
+                  <input type="hidden" name="tenant_id" value="{{ n.id }}">
+                  <button type="submit" class="text-xs bg-rose-100 hover:bg-rose-600 hover:text-white text-rose-700 px-3 py-1.5 rounded-lg font-medium transition">
+                    Eliminar
                   </button>
                 </form>
               </div>
@@ -2208,7 +2320,7 @@ def ruta_admin_ventas():
     </body>
     </html>
     """
-    return render_template_string(admin_html, nichos=nichos)
+    return _sin_cache(make_response(render_template_string(admin_html, nichos=nichos)))
 
 
 @multi_bp.route("/admin/cambiar-demo", methods=["POST"])
@@ -2224,11 +2336,11 @@ def ruta_cita_accion():
     tenant_id = int(request.form.get("tenant_id", 0))
     cita_id = int(request.form.get("cita_id", 0))
     accion = request.form.get("accion", "")
-    slug_retorno = (request.form.get("slug") or "").strip()
+    origen = (request.form.get("origen") or "").strip()
     if tenant_id and accion:
         actualizar_estado_cita_crm(tenant_id, cita_id, accion)
-    if slug_retorno:
-        return redirect(f"/negocio/{slug_retorno}")
+    if origen == "negocio":
+        return redirect("/negocio")
     return redirect("/panel-demo")
 
 
