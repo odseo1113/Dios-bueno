@@ -57,16 +57,16 @@ def _parsear_hora(valor, por_defecto: time) -> time:
     return por_defecto
 
 
-def _condicion_cuenta(cur, tabla: str, alias: str = "") -> tuple[str, list]:
+def _condicion_cuenta(cur, tabla: str, alias: str = "") -> str:
     pref = f"{alias}." if alias else ""
     cols = _cols_tabla(cur, tabla)
     if "tenant_id" in cols and "business_id" in cols:
-        return f"({pref}tenant_id = %s OR {pref}business_id = %s)", []
+        return f"({pref}tenant_id = %s OR {pref}business_id = %s)"
     if "tenant_id" in cols:
-        return f"{pref}tenant_id = %s", []
+        return f"{pref}tenant_id = %s"
     if "business_id" in cols:
-        return f"{pref}business_id = %s", []
-    return "TRUE", []
+        return f"{pref}business_id = %s"
+    return "TRUE"
 
 
 def _params_cuenta(cur, tabla: str, tenant_id: int) -> tuple:
@@ -241,7 +241,7 @@ def inicializar_esquema_multi():
                                 (tid, f"Atención {tnombre}", "General"),
                             )
 
-                    cond_srv, _ = _condicion_cuenta(cur, "servicios")
+                    cond_srv = _condicion_cuenta(cur, "servicios")
                     cur.execute(f"SELECT COUNT(*) FROM servicios WHERE {cond_srv};", _params_cuenta(cur, "servicios", tid))
                     if cur.fetchone()[0] == 0:
                         if "canin" in nicho_txt or "canin" in nom_txt:
@@ -361,7 +361,7 @@ def obtener_horas_disponibles(
         })
 
     ids_prof_validos = [p["id"] for p in profesionales_cfg if p["id"] is not None]
-    cond_citas, _ = _condicion_cuenta(cur, "citas")
+    cond_citas = _condicion_cuenta(cur, "citas")
 
     cur.execute(
         f"""
@@ -496,7 +496,7 @@ def _guardar_sesion(cur, telefono: str, tenant_id: int, paso: str, datos: dict):
 
 
 def _listar_servicios(cur, tenant_id: int):
-    cond_srv, _ = _condicion_cuenta(cur, "servicios")
+    cond_srv = _condicion_cuenta(cur, "servicios")
     cur.execute(
         f"""
         SELECT id, nombre, duracion_min, precio
@@ -730,7 +730,7 @@ def procesar_mensaje_whatsapp(telefono: str, cuerpo_mensaje: str) -> str:
 
 
 def _ver_citas_activas(cur, telefono: str, tenant_id: int) -> str:
-    cond_citas, _ = _condicion_cuenta(cur, "citas")
+    cond_citas = _condicion_cuenta(cur, "citas")
     cur.execute(
         f"""
         SELECT id, COALESCE(servicio_nombre, servicio), hora_inicio, hora_fin, estado
@@ -775,7 +775,7 @@ def _ver_pqrs(cur, telefono: str, tenant_id: int) -> str:
 
 
 def _cancelar_ultima_cita(cur, telefono: str, tenant_id: int) -> str:
-    cond_citas, _ = _condicion_cuenta(cur, "citas")
+    cond_citas = _condicion_cuenta(cur, "citas")
     cur.execute(
         f"""
         SELECT id, COALESCE(servicio_nombre, servicio), hora_inicio, hora_fin
@@ -816,7 +816,7 @@ def actualizar_estado_cita_crm(tenant_id: int, cita_id: int, accion: str):
     try:
         with conn:
             with conn.cursor() as cur:
-                cond_citas, _ = _condicion_cuenta(cur, "citas")
+                cond_citas = _condicion_cuenta(cur, "citas")
                 if accion == "pagar":
                     cur.execute(
                         f"""
@@ -883,7 +883,7 @@ def obtener_analitica_bi(tenant_id: int):
     conn = get_db_connection()
     try:
         with conn.cursor() as cur:
-            cond_c, _ = _condicion_cuenta(cur, "citas", "c")
+            cond_c = _condicion_cuenta(cur, "citas", "c")
             p_c = _params_cuenta(cur, "citas", tenant_id)
 
             cur.execute(
@@ -971,7 +971,9 @@ def obtener_datos_panel(tenant_id: int):
                 for r in cur.fetchall()
             ]
 
-            cond_citas, _ = _condicion_cuenta(cur, "citas")
+            cols_citas = _cols_tabla(cur, "citas")
+            tiene_fecha = "fecha" in cols_citas
+            cond_citas = _condicion_cuenta(cur, "citas")
             p_citas = _params_cuenta(cur, "citas", tenant_id)
 
             cur.execute(
@@ -1011,9 +1013,10 @@ def obtener_datos_panel(tenant_id: int):
                 for r in cur.fetchall()
             ]
 
+            sel_fecha = ", fecha" if tiene_fecha else ""
             cur.execute(
                 f"""
-                SELECT id, COALESCE(cliente_telefono, cliente), COALESCE(servicio_nombre, servicio), hora_inicio, hora_fin, duracion_total_min, estado, COALESCE(monto, precio, 0), (pagado OR estado = 'completada'), fecha
+                SELECT id, COALESCE(cliente_telefono, cliente), COALESCE(servicio_nombre, servicio), hora_inicio, hora_fin, duracion_total_min, estado, COALESCE(monto, precio, 0), (pagado OR estado = 'completada'){sel_fecha}
                 FROM citas
                 WHERE {cond_citas}
                 ORDER BY id DESC
@@ -1021,20 +1024,26 @@ def obtener_datos_panel(tenant_id: int):
                 """,
                 p_citas,
             )
-            citas = [
-                {
+            citas = []
+            for r in cur.fetchall():
+                if r[3]:
+                    inicio_txt = r[3].strftime("%Y-%m-%d %H:%M")
+                elif tiene_fecha and len(r) > 9 and r[9]:
+                    inicio_txt = str(r[9])
+                else:
+                    inicio_txt = ""
+
+                citas.append({
                     "id": r[0],
                     "telefono": r[1],
                     "servicio": r[2],
-                    "inicio": r[3].strftime("%Y-%m-%d %H:%M") if r[3] else (str(r[9]) if r[9] else ""),
+                    "inicio": inicio_txt,
                     "fin": r[4].strftime("%H:%M") if r[4] else "",
                     "duracion": r[5] or 30,
                     "estado": r[6],
                     "monto": float(r[7] or 0),
                     "pagado": bool(r[8]),
-                }
-                for r in cur.fetchall()
-            ]
+                })
 
             return {
                 "tenants": tenants,
