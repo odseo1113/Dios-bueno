@@ -411,6 +411,23 @@ def crear_nicho_independiente(nombre: str, tipo_nicho: str = "general", codigo_a
         conn.close()
 
 
+def actualizar_contrasena_nicho(tenant_id: int, nueva_clave: str) -> bool:
+    clave_limpia = (nueva_clave or "").strip()
+    if len(clave_limpia) < 4:
+        return False
+    conn = get_db_connection()
+    try:
+        with conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE tenants SET codigo_acceso = %s WHERE id = %s;",
+                    (clave_limpia, int(tenant_id)),
+                )
+                return cur.rowcount > 0
+    finally:
+        conn.close()
+
+
 def buscar_nicho_por_nombre_y_clave(nombre_ingresado: str, clave_ingresada: str):
     objetivo_norm = _normalizar_nombre(nombre_ingresado)
     clave_limpia = (clave_ingresada or "").strip()
@@ -1303,7 +1320,15 @@ def obtener_datos_panel(tenant_id: int):
         conn.close()
 
 
-def _renderizar_crm_nicho(tenant: dict, datos: dict, bi: dict, pqrs_lista: list, modo_demo_selector: bool = False):
+def _renderizar_crm_nicho(
+    tenant: dict,
+    datos: dict,
+    bi: dict,
+    pqrs_lista: list,
+    modo_demo_selector: bool = False,
+    msg_clave_ok: str = None,
+    msg_clave_err: str = None,
+):
     html = """
     <!doctype html>
     <html lang="es">
@@ -1343,7 +1368,7 @@ def _renderizar_crm_nicho(tenant: dict, datos: dict, bi: dict, pqrs_lista: list,
           {% else %}
           <div class="flex items-center gap-2">
             <span class="text-xs text-slate-300 bg-white/10 px-3 py-1.5 rounded-xl border border-white/10">
-              Cuenta aislada · {{ tenant.nombre }}
+              Historial protegido · {{ tenant.nombre }}
             </span>
           </div>
           {% endif %}
@@ -1351,6 +1376,17 @@ def _renderizar_crm_nicho(tenant: dict, datos: dict, bi: dict, pqrs_lista: list,
       </header>
 
       <main class="max-w-5xl mx-auto px-4 py-6 space-y-6">
+        {% if msg_clave_ok %}
+          <div class="bg-emerald-50 border border-emerald-200 text-emerald-800 text-sm rounded-2xl px-4 py-3 font-medium">
+            ✅ {{ msg_clave_ok }}
+          </div>
+        {% endif %}
+        {% if msg_clave_err %}
+          <div class="bg-rose-50 border border-rose-200 text-rose-800 text-sm rounded-2xl px-4 py-3 font-medium">
+            ⚠️ {{ msg_clave_err }}
+          </div>
+        {% endif %}
+
         <section class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
           <div class="bg-white rounded-2xl p-4 shadow-sm border border-slate-200/80">
             <p class="text-xs font-semibold text-slate-500 uppercase">Cobrado Hoy</p>
@@ -1436,7 +1472,7 @@ def _renderizar_crm_nicho(tenant: dict, datos: dict, bi: dict, pqrs_lista: list,
         <section class="bg-white rounded-2xl shadow-sm border border-slate-200/80 overflow-hidden">
           <div class="px-5 py-4 border-b border-slate-100 flex items-center justify-between">
             <h2 class="font-bold text-slate-800">📅 Agenda, Turnos y Reservas</h2>
-            <span class="text-xs text-slate-400">Duración respetada por servicio</span>
+            <span class="text-xs text-slate-400">Registros históricos no eliminables</span>
           </div>
           <div class="divide-y divide-slate-100">
             {% for c in datos.citas %}
@@ -1503,6 +1539,39 @@ def _renderizar_crm_nicho(tenant: dict, datos: dict, bi: dict, pqrs_lista: list,
             {% endfor %}
           </div>
         </section>
+
+        {% if not modo_demo_selector %}
+        <section class="bg-white rounded-2xl p-5 shadow-sm border border-slate-200/80">
+          <div class="mb-3">
+            <h2 class="font-bold text-slate-800 text-sm">🔑 Cambiar contraseña del negocio</h2>
+            <p class="text-xs text-slate-500">Actualiza tu clave cuando quieras. Tus citas, servicios y solicitudes permanecen intactos.</p>
+          </div>
+          <form action="/negocio/cambiar-clave" method="POST" class="grid grid-cols-1 sm:grid-cols-4 gap-3 items-end">
+            <input type="hidden" name="tenant_id" value="{{ tenant.id }}">
+            <input type="hidden" name="slug" value="{{ tenant.slug or '' }}">
+            <div>
+              <label class="block text-xs font-semibold text-slate-600 mb-1">Contraseña actual</label>
+              <input type="password" name="clave_actual" required
+                class="w-full border border-slate-300 rounded-xl px-3 py-2 text-sm">
+            </div>
+            <div>
+              <label class="block text-xs font-semibold text-slate-600 mb-1">Nueva contraseña</label>
+              <input type="password" name="clave_nueva" minlength="4" required
+                class="w-full border border-slate-300 rounded-xl px-3 py-2 text-sm">
+            </div>
+            <div>
+              <label class="block text-xs font-semibold text-slate-600 mb-1">Confirmar nueva</label>
+              <input type="password" name="clave_confirmar" minlength="4" required
+                class="w-full border border-slate-300 rounded-xl px-3 py-2 text-sm">
+            </div>
+            <div>
+              <button type="submit" class="w-full bg-slate-900 hover:bg-indigo-600 text-white text-sm font-semibold px-4 py-2 rounded-xl transition">
+                Guardar nueva clave
+              </button>
+            </div>
+          </form>
+        </section>
+        {% endif %}
       </main>
 
       <script>
@@ -1540,7 +1609,16 @@ def _renderizar_crm_nicho(tenant: dict, datos: dict, bi: dict, pqrs_lista: list,
     </body>
     </html>
     """
-    return render_template_string(html, tenant=tenant, datos=datos, bi=bi, pqrs_lista=pqrs_lista, modo_demo_selector=modo_demo_selector)
+    return render_template_string(
+        html,
+        tenant=tenant,
+        datos=datos,
+        bi=bi,
+        pqrs_lista=pqrs_lista,
+        modo_demo_selector=modo_demo_selector,
+        msg_clave_ok=msg_clave_ok,
+        msg_clave_err=msg_clave_err,
+    )
 
 
 def _renderizar_tarjeta_acceso_negocio(error_msg: str = None, modo_registro: bool = False, info_msg: str = None):
@@ -1592,7 +1670,7 @@ def _renderizar_tarjeta_acceso_negocio(error_msg: str = None, modo_registro: boo
             </div>
             <div>
               <label class="block text-sm font-medium text-slate-800 mb-1">Contraseña:</label>
-              <input type="password" name="contrasena" required
+              <input type="password" name="contrasena" minlength="4" required
                 class="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm text-slate-900 focus:outline-none focus:border-blue-600">
             </div>
             <button type="submit" class="bg-blue-600 hover:bg-blue-700 text-white font-medium text-sm px-4 py-2.5 rounded-lg transition">
@@ -1628,6 +1706,62 @@ def _renderizar_tarjeta_acceso_negocio(error_msg: str = None, modo_registro: boo
     </html>
     """
     return render_template_string(html, error_msg=error_msg, modo_registro=modo_registro, info_msg=info_msg)
+
+
+@multi_bp.route("/negocio/cambiar-clave", methods=["POST"])
+def ruta_cambiar_clave_negocio():
+    inicializar_esquema_multi()
+    tenant_id_raw = (request.form.get("tenant_id") or "").strip()
+    if not tenant_id_raw.isdigit():
+        return redirect("/negocio")
+
+    tenant_id = int(tenant_id_raw)
+    nicho = obtener_nicho_por_id(tenant_id)
+    if not nicho:
+        return redirect("/negocio")
+
+    cookie_name = f"nicho_auth_{nicho['id']}"
+    if not _verificar_token_nicho(request.cookies.get(cookie_name, ""), nicho["id"], nicho["codigo_acceso"]):
+        return redirect("/negocio")
+
+    clave_actual = (request.form.get("clave_actual") or "").strip()
+    clave_nueva = (request.form.get("clave_nueva") or "").strip()
+    clave_confirmar = (request.form.get("clave_confirmar") or "").strip()
+
+    msg_ok = None
+    msg_err = None
+
+    if not hmac.compare_digest(clave_actual, nicho["codigo_acceso"]):
+        msg_err = "La contraseña actual no coincide."
+    elif len(clave_nueva) < 4:
+        msg_err = "La nueva contraseña debe tener al menos 4 caracteres."
+    elif clave_nueva != clave_confirmar:
+        msg_err = "La nueva contraseña y su confirmación no coinciden."
+    else:
+        if actualizar_contrasena_nicho(nicho["id"], clave_nueva):
+            nicho["codigo_acceso"] = clave_nueva
+            msg_ok = "Contraseña actualizada correctamente. Todos tus datos siguen intactos."
+        else:
+            msg_err = "No se pudo actualizar la contraseña."
+
+    datos = obtener_datos_panel(nicho["id"])
+    bi = obtener_analitica_bi(nicho["id"])
+    pqrs_lista = obtener_pqrs_panel(nicho["id"])
+    resp = make_response(
+        _renderizar_crm_nicho(
+            nicho,
+            datos,
+            bi,
+            pqrs_lista,
+            modo_demo_selector=False,
+            msg_clave_ok=msg_ok,
+            msg_clave_err=msg_err,
+        )
+    )
+    if msg_ok:
+        resp.set_cookie("nicho_sesion_id", str(nicho["id"]), httponly=True, samesite="Lax", max_age=86400 * 7)
+        resp.set_cookie(cookie_name, _firmar_token_nicho(nicho["id"], clave_nueva), httponly=True, samesite="Lax", max_age=86400 * 7)
+    return resp
 
 
 @multi_bp.route("/negocio", methods=["GET", "POST"])
