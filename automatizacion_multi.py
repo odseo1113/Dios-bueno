@@ -18,6 +18,9 @@ MESES_ES = {
 }
 DIAS_ES = ["Lun", "Mar", "Mié", "Jue", "Vie", "Sáb", "Dom"]
 
+UMBRAL_MARGEN_SMS = 1800
+TOPE_MENSUAL_SMS = 2000
+
 
 def get_db_connection():
     database_url = os.environ.get("DATABASE_URL")
@@ -148,6 +151,78 @@ def _resolver_business_id_valido(cur, cols_citas: set, tenant_id: int):
     return None
 
 
+def _periodo_actual_str() -> str:
+    return date.today().strftime("%Y-%m")
+
+
+def _registrar_uso_mensaje(cur, tenant_id: int, entrantes: int = 0, salientes: int = 0, periodo: str = None):
+    mes = periodo or _periodo_actual_str()
+    inc_ent = max(0, int(entrantes or 0))
+    inc_sal = max(0, int(salientes or 0))
+    inc_tot = inc_ent + inc_sal
+    if inc_tot <= 0:
+        return
+    cur.execute(
+        """
+        INSERT INTO uso_mensajes_whatsapp (tenant_id, periodo_mes, entrantes, salientes, total_mensajes, actualizado_en)
+        VALUES (%s, %s, %s, %s, %s, CURRENT_TIMESTAMP)
+        ON CONFLICT (tenant_id, periodo_mes)
+        DO UPDATE SET
+            entrantes = uso_mensajes_whatsapp.entrantes + EXCLUDED.entrantes,
+            salientes = uso_mensajes_whatsapp.salientes + EXCLUDED.salientes,
+            total_mensajes = uso_mensajes_whatsapp.total_mensajes + EXCLUDED.total_mensajes,
+            actualizado_en = CURRENT_TIMESTAMP;
+        """,
+        (int(tenant_id), mes, inc_ent, inc_sal, inc_tot),
+    )
+
+
+def _resumen_uso_mensual(cur, tenant_id: int, periodo: str = None) -> dict:
+    mes = periodo or _periodo_actual_str()
+    cur.execute(
+        """
+        SELECT entrantes, salientes, total_mensajes
+        FROM uso_mensajes_whatsapp
+        WHERE tenant_id = %s AND periodo_mes = %s;
+        """,
+        (int(tenant_id), mes),
+    )
+    row = cur.fetchone()
+    entrantes = int(row[0] or 0) if row else 0
+    salientes = int(row[1] or 0) if row else 0
+    total = int(row[2] or 0) if row else 0
+
+    pct_tope = round((total / TOPE_MENSUAL_SMS) * 100, 1) if TOPE_MENSUAL_SMS > 0 else 0.0
+    restantes_margen = max(0, UMBRAL_MARGEN_SMS - total)
+    restantes_tope = max(0, TOPE_MENSUAL_SMS - total)
+    excedentes = max(0, total - TOPE_MENSUAL_SMS)
+
+    if total >= TOPE_MENSUAL_SMS:
+        estado = "tope_superado"
+        etiqueta_estado = "Tope 2.000 superado"
+    elif total >= UMBRAL_MARGEN_SMS:
+        estado = "margen_alerta"
+        etiqueta_estado = "En colchón (1.800–2.000)"
+    else:
+        estado = "normal"
+        etiqueta_estado = "Dentro del margen"
+
+    return {
+        "periodo_mes": mes,
+        "entrantes": entrantes,
+        "salientes": salientes,
+        "total": total,
+        "umbral_margen": UMBRAL_MARGEN_SMS,
+        "tope_mensual": TOPE_MENSUAL_SMS,
+        "pct_tope": pct_tope,
+        "restantes_margen": restantes_margen,
+        "restantes_tope": restantes_tope,
+        "excedentes": excedentes,
+        "estado": estado,
+        "etiqueta_estado": etiqueta_estado,
+    }
+
+
 def _poblar_datos_base_nicho(cur, tid: int, tnombre: str, tnicho: str):
     nicho_txt = (tnicho or "").lower()
     nom_txt = (tnombre or "").lower()
@@ -226,6 +301,19 @@ def inicializar_esquema_multi():
                 cur.execute("ALTER TABLE tenants ADD COLUMN IF NOT EXISTS tipo_nicho VARCHAR(40) NOT NULL DEFAULT 'general';")
                 cur.execute("ALTER TABLE tenants ADD COLUMN IF NOT EXISTS slug VARCHAR(80);")
                 cur.execute("ALTER TABLE tenants ADD COLUMN IF NOT EXISTS codigo_acceso VARCHAR(40);")
+
+                cur.execute("""
+                    CREATE TABLE IF NOT EXISTS uso_mensajes_whatsapp (
+                        id SERIAL PRIMARY KEY,
+                        tenant_id INTEGER NOT NULL,
+                        periodo_mes VARCHAR(7) NOT NULL,
+                        entrantes INTEGER NOT NULL DEFAULT 0,
+                        salientes INTEGER NOT NULL DEFAULT 0,
+                        total_mensajes INTEGER NOT NULL DEFAULT 0,
+                        actualizado_en TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                        UNIQUE (tenant_id, periodo_mes)
+                    );
+                """)
 
                 cur.execute("ALTER TABLE servicios ADD COLUMN IF NOT EXISTS tenant_id INTEGER;")
                 cur.execute("ALTER TABLE servicios ADD COLUMN IF NOT EXISTS duracion_min INTEGER NOT NULL DEFAULT 30;")
@@ -794,6 +882,184 @@ def _menu_principal_texto(tenant: dict) -> str:
     )
 
 
+def _generar_respuesta_bot(cur, tenant: dict, telefono: str, texto: str, cmd: str) -> str:
+    tenant_id = tenant["id"]
+    paso, datos = _cargar_sesion(cur, telefono, tenant_id)
+
+    if cmd in ("hola", "menu", "menú", "inicio", "0"):
+        _guardar_sesion(cur, telefono, tenant_id, "menu", {})
+        return _menu_principal_texto(tenant)
+
+    if cmd == "cancelar":
+        return _cancelar_ultima_cita(cur, telefono, tenant_id)
+
+    if paso == "menu":
+        if cmd == "1":
+            servicios = _listar_servicios(cur, tenant_id)
+            if not servicios:
+                return "Aún no hay opciones configuradas para esta cuenta."
+            lineas = ["Selecciona una opción:\n"]
+            for i, s in enumerate(servicios, start=1):
+                dur_txt = _formatear_duracion(s["duracion_min"])
+                lineas.append(f"{i}. *{s['nombre']}* — {dur_txt}")
+            lineas.append("\nResponde con el *número* (o *0* para volver).")
+            _guardar_sesion(cur, telefono, tenant_id, "eligiendo_servicio", {})
+            return "\n".join(lineas)
+
+        if cmd == "2":
+            return _ver_citas_activas(cur, telefono, tenant_id)
+
+        if cmd == "3":
+            _guardar_sesion(cur, telefono, tenant_id, "esperando_unidad_pqrs", {})
+            return "Indica tu *referencia, área o identificación* (ej. *Apto 302 / Caso / Área*):"
+
+        if cmd == "4":
+            return _ver_pqrs(cur, telefono, tenant_id)
+
+        if cmd == "5":
+            return _cancelar_ultima_cita(cur, telefono, tenant_id)
+
+        return _menu_principal_texto(tenant)
+
+    if paso == "eligiendo_servicio":
+        servicios = _listar_servicios(cur, tenant_id)
+        if not cmd.isdigit() or not (1 <= int(cmd) <= len(servicios)):
+            return "Por favor escribe un *número* válido de la lista (o *0* para volver)."
+        elegido = servicios[int(cmd) - 1]
+        dias = obtener_calendario_dias(cur, tenant_id, elegido["duracion_min"], dias_adelante=7)
+        datos_sig = {"servicio": elegido, "dias": dias}
+        _guardar_sesion(cur, telefono, tenant_id, "eligiendo_dia", datos_sig)
+        return formatear_calendario(elegido["nombre"], elegido["duracion_min"], dias)
+
+    if paso == "eligiendo_dia":
+        dias = datos.get("dias") or []
+        servicio = datos.get("servicio")
+        if not cmd.isdigit() or not (1 <= int(cmd) <= len(dias)):
+            return "Escribe el *número* de un día de la lista (o *0* para volver)."
+        dia_sel = dias[int(cmd) - 1]
+        horas = dia_sel.get("horas") or []
+        if not horas:
+            return f"*{dia_sel['etiqueta']}* no tiene bloque disponible para *{servicio['nombre']}*. Elige otro día."
+        datos["dia_seleccionado"] = dia_sel
+        _guardar_sesion(cur, telefono, tenant_id, "eligiendo_hora", datos)
+        lineas = [f"🕒 *Horarios disponibles para {dia_sel['etiqueta']}* ({servicio['nombre']}):\n"]
+        for idx, h in enumerate(horas, start=1):
+            lineas.append(f"{idx}. *{h['hora']}* - {h['hora_fin']}")
+        lineas.append("\nResponde con el *número* del horario (o *0* para volver).")
+        return "\n".join(lineas)
+
+    if paso == "eligiendo_hora":
+        dia_sel = datos.get("dia_seleccionado") or {}
+        servicio = datos.get("servicio") or {}
+        horas = dia_sel.get("horas") or []
+        if not cmd.isdigit() or not (1 <= int(cmd) <= len(horas)):
+            return "Escribe el *número* de un horario de la lista (o *0* para volver)."
+
+        hora_sel = horas[int(cmd) - 1]
+        fecha_base = date.fromisoformat(dia_sel["fecha"])
+        hh, mm = map(int, hora_sel["hora"].split(":"))
+        dt_inicio = datetime.combine(fecha_base, time(hh, mm))
+        dur_min = int(servicio.get("duracion_min") or 30)
+        dt_fin = dt_inicio + timedelta(minutes=dur_min)
+        monto = float(servicio.get("precio") or 0)
+        srv_nombre = servicio.get("nombre", "Atención")
+        fecha_txt = f"{dia_sel.get('etiqueta')} {hora_sel['hora']}"
+
+        cols_citas = _cols_tabla(cur, "citas")
+        biz_val = _resolver_business_id_valido(cur, cols_citas, tenant_id)
+        if "business_id" in cols_citas:
+            cur.execute(
+                """
+                INSERT INTO citas (
+                    tenant_id, business_id, cliente, cliente_telefono, servicio, servicio_nombre,
+                    precio, fecha, duracion_total_min, hora_inicio, hora_fin,
+                    profesional_id, estado, monto, pagado
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'agendada', %s, FALSE)
+                RETURNING id;
+                """,
+                (
+                    tenant_id,
+                    biz_val,
+                    telefono,
+                    telefono,
+                    srv_nombre,
+                    srv_nombre,
+                    monto,
+                    fecha_txt,
+                    dur_min,
+                    dt_inicio,
+                    dt_fin,
+                    hora_sel.get("profesional_id"),
+                    monto,
+                ),
+            )
+        else:
+            cur.execute(
+                """
+                INSERT INTO citas (
+                    tenant_id, cliente, cliente_telefono, servicio, servicio_nombre,
+                    precio, fecha, duracion_total_min, hora_inicio, hora_fin,
+                    profesional_id, estado, monto, pagado
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'agendada', %s, FALSE)
+                RETURNING id;
+                """,
+                (
+                    tenant_id,
+                    telefono,
+                    telefono,
+                    srv_nombre,
+                    srv_nombre,
+                    monto,
+                    fecha_txt,
+                    dur_min,
+                    dt_inicio,
+                    dt_fin,
+                    hora_sel.get("profesional_id"),
+                    monto,
+                ),
+            )
+        cita_id = cur.fetchone()[0]
+        _guardar_sesion(cur, telefono, tenant_id, "menu", {})
+
+        return (
+            f"✅ *¡Registro #{cita_id} confirmado!*\n"
+            f"• *Servicio / Trámite:* {srv_nombre} ({_formatear_duracion(dur_min)})\n"
+            f"• *Fecha:* {dia_sel.get('etiqueta')}\n"
+            f"• *Horario:* {hora_sel['hora']} - {hora_sel['hora_fin']}\n"
+            f"• *Estado:* Agendada\n\n"
+            "Escribe *CANCELAR* para liberar este cupo o *MENU* para volver al inicio."
+        )
+
+    if paso == "esperando_unidad_pqrs":
+        datos["unidad"] = texto
+        _guardar_sesion(cur, telefono, tenant_id, "esperando_desc_pqrs", datos)
+        return "Describe brevemente tu solicitud, trámite o novedad:"
+
+    if paso == "esperando_desc_pqrs":
+        unidad = datos.get("unidad", "General")
+        cur.execute(
+            """
+            INSERT INTO pqrs_casos (tenant_id, telefono, unidad, descripcion, estado)
+            VALUES (%s, %s, %s, %s, 'abierto')
+            RETURNING id;
+            """,
+            (tenant_id, telefono, unidad, texto),
+        )
+        radicado_id = cur.fetchone()[0]
+        _guardar_sesion(cur, telefono, tenant_id, "menu", {})
+        return (
+            f"✅ *Solicitud radicada con éxito*\n"
+            f"• *Radicado:* RAD-{radicado_id}\n"
+            f"• *Referencia:* {unidad}\n"
+            f"• *Estado:* Abierto"
+        )
+
+    _guardar_sesion(cur, telefono, tenant_id, "menu", {})
+    return _menu_principal_texto(tenant)
+
+
 def procesar_mensaje_whatsapp(telefono: str, cuerpo_mensaje: str, tenant_id_forzado: int = None) -> str:
     texto = (cuerpo_mensaje or "").strip()
     cmd = texto.lower()
@@ -814,180 +1080,12 @@ def procesar_mensaje_whatsapp(telefono: str, cuerpo_mensaje: str, tenant_id_forz
                     tenant = obtener_tenant_activo(cur)
 
                 tenant_id = tenant["id"]
-                paso, datos = _cargar_sesion(cur, telefono, tenant_id)
+                _registrar_uso_mensaje(cur, tenant_id, entrantes=1, salientes=0)
 
-                if cmd in ("hola", "menu", "menú", "inicio", "0"):
-                    _guardar_sesion(cur, telefono, tenant_id, "menu", {})
-                    return _menu_principal_texto(tenant)
-
-                if cmd == "cancelar":
-                    return _cancelar_ultima_cita(cur, telefono, tenant_id)
-
-                if paso == "menu":
-                    if cmd == "1":
-                        servicios = _listar_servicios(cur, tenant_id)
-                        if not servicios:
-                            return "Aún no hay opciones configuradas para esta cuenta."
-                        lineas = ["Selecciona una opción:\n"]
-                        for i, s in enumerate(servicios, start=1):
-                            dur_txt = _formatear_duracion(s["duracion_min"])
-                            lineas.append(f"{i}. *{s['nombre']}* — {dur_txt}")
-                        lineas.append("\nResponde con el *número* (o *0* para volver).")
-                        _guardar_sesion(cur, telefono, tenant_id, "eligiendo_servicio", {})
-                        return "\n".join(lineas)
-
-                    if cmd == "2":
-                        return _ver_citas_activas(cur, telefono, tenant_id)
-
-                    if cmd == "3":
-                        _guardar_sesion(cur, telefono, tenant_id, "esperando_unidad_pqrs", {})
-                        return "Indica tu *referencia, área o identificación* (ej. *Apto 302 / Caso / Área*):"
-
-                    if cmd == "4":
-                        return _ver_pqrs(cur, telefono, tenant_id)
-
-                    if cmd == "5":
-                        return _cancelar_ultima_cita(cur, telefono, tenant_id)
-
-                    return _menu_principal_texto(tenant)
-
-                if paso == "eligiendo_servicio":
-                    servicios = _listar_servicios(cur, tenant_id)
-                    if not cmd.isdigit() or not (1 <= int(cmd) <= len(servicios)):
-                        return "Por favor escribe un *número* válido de la lista (o *0* para volver)."
-                    elegido = servicios[int(cmd) - 1]
-                    dias = obtener_calendario_dias(cur, tenant_id, elegido["duracion_min"], dias_adelante=7)
-                    datos_sig = {"servicio": elegido, "dias": dias}
-                    _guardar_sesion(cur, telefono, tenant_id, "eligiendo_dia", datos_sig)
-                    return formatear_calendario(elegido["nombre"], elegido["duracion_min"], dias)
-
-                if paso == "eligiendo_dia":
-                    dias = datos.get("dias") or []
-                    servicio = datos.get("servicio")
-                    if not cmd.isdigit() or not (1 <= int(cmd) <= len(dias)):
-                        return "Escribe el *número* de un día de la lista (o *0* para volver)."
-                    dia_sel = dias[int(cmd) - 1]
-                    horas = dia_sel.get("horas") or []
-                    if not horas:
-                        return f"*{dia_sel['etiqueta']}* no tiene bloque disponible para *{servicio['nombre']}*. Elige otro día."
-                    datos["dia_seleccionado"] = dia_sel
-                    _guardar_sesion(cur, telefono, tenant_id, "eligiendo_hora", datos)
-                    lineas = [f"🕒 *Horarios disponibles para {dia_sel['etiqueta']}* ({servicio['nombre']}):\n"]
-                    for idx, h in enumerate(horas, start=1):
-                        lineas.append(f"{idx}. *{h['hora']}* - {h['hora_fin']}")
-                    lineas.append("\nResponde con el *número* del horario (o *0* para volver).")
-                    return "\n".join(lineas)
-
-                if paso == "eligiendo_hora":
-                    dia_sel = datos.get("dia_seleccionado") or {}
-                    servicio = datos.get("servicio") or {}
-                    horas = dia_sel.get("horas") or []
-                    if not cmd.isdigit() or not (1 <= int(cmd) <= len(horas)):
-                        return "Escribe el *número* de un horario de la lista (o *0* para volver)."
-
-                    hora_sel = horas[int(cmd) - 1]
-                    fecha_base = date.fromisoformat(dia_sel["fecha"])
-                    hh, mm = map(int, hora_sel["hora"].split(":"))
-                    dt_inicio = datetime.combine(fecha_base, time(hh, mm))
-                    dur_min = int(servicio.get("duracion_min") or 30)
-                    dt_fin = dt_inicio + timedelta(minutes=dur_min)
-                    monto = float(servicio.get("precio") or 0)
-                    srv_nombre = servicio.get("nombre", "Atención")
-                    fecha_txt = f"{dia_sel.get('etiqueta')} {hora_sel['hora']}"
-
-                    cols_citas = _cols_tabla(cur, "citas")
-                    biz_val = _resolver_business_id_valido(cur, cols_citas, tenant_id)
-                    if "business_id" in cols_citas:
-                        cur.execute(
-                            """
-                            INSERT INTO citas (
-                                tenant_id, business_id, cliente, cliente_telefono, servicio, servicio_nombre,
-                                precio, fecha, duracion_total_min, hora_inicio, hora_fin,
-                                profesional_id, estado, monto, pagado
-                            )
-                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'agendada', %s, FALSE)
-                            RETURNING id;
-                            """,
-                            (
-                                tenant_id,
-                                biz_val,
-                                telefono,
-                                telefono,
-                                srv_nombre,
-                                srv_nombre,
-                                monto,
-                                fecha_txt,
-                                dur_min,
-                                dt_inicio,
-                                dt_fin,
-                                hora_sel.get("profesional_id"),
-                                monto,
-                            ),
-                        )
-                    else:
-                        cur.execute(
-                            """
-                            INSERT INTO citas (
-                                tenant_id, cliente, cliente_telefono, servicio, servicio_nombre,
-                                precio, fecha, duracion_total_min, hora_inicio, hora_fin,
-                                profesional_id, estado, monto, pagado
-                            )
-                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'agendada', %s, FALSE)
-                            RETURNING id;
-                            """,
-                            (
-                                tenant_id,
-                                telefono,
-                                telefono,
-                                srv_nombre,
-                                srv_nombre,
-                                monto,
-                                fecha_txt,
-                                dur_min,
-                                dt_inicio,
-                                dt_fin,
-                                hora_sel.get("profesional_id"),
-                                monto,
-                            ),
-                        )
-                    cita_id = cur.fetchone()[0]
-                    _guardar_sesion(cur, telefono, tenant_id, "menu", {})
-
-                    return (
-                        f"✅ *¡Registro #{cita_id} confirmado!*\n"
-                        f"• *Servicio / Trámite:* {srv_nombre} ({_formatear_duracion(dur_min)})\n"
-                        f"• *Fecha:* {dia_sel.get('etiqueta')}\n"
-                        f"• *Horario:* {hora_sel['hora']} - {hora_sel['hora_fin']}\n"
-                        f"• *Estado:* Agendada\n\n"
-                        "Escribe *CANCELAR* para liberar este cupo o *MENU* para volver al inicio."
-                    )
-
-                if paso == "esperando_unidad_pqrs":
-                    datos["unidad"] = texto
-                    _guardar_sesion(cur, telefono, tenant_id, "esperando_desc_pqrs", datos)
-                    return "Describe brevemente tu solicitud, trámite o novedad:"
-
-                if paso == "esperando_desc_pqrs":
-                    unidad = datos.get("unidad", "General")
-                    cur.execute(
-                        """
-                        INSERT INTO pqrs_casos (tenant_id, telefono, unidad, descripcion, estado)
-                        VALUES (%s, %s, %s, %s, 'abierto')
-                        RETURNING id;
-                        """,
-                        (tenant_id, telefono, unidad, texto),
-                    )
-                    radicado_id = cur.fetchone()[0]
-                    _guardar_sesion(cur, telefono, tenant_id, "menu", {})
-                    return (
-                        f"✅ *Solicitud radicada con éxito*\n"
-                        f"• *Radicado:* RAD-{radicado_id}\n"
-                        f"• *Referencia:* {unidad}\n"
-                        f"• *Estado:* Abierto"
-                    )
-
-                _guardar_sesion(cur, telefono, tenant_id, "menu", {})
-                return _menu_principal_texto(tenant)
+                respuesta = _generar_respuesta_bot(cur, tenant, telefono, texto, cmd)
+                if respuesta and respuesta.strip():
+                    _registrar_uso_mensaje(cur, tenant_id, entrantes=0, salientes=1)
+                return respuesta
     finally:
         conn.close()
 
@@ -1228,11 +1326,27 @@ def obtener_datos_panel(tenant_id: int):
     conn = get_db_connection()
     try:
         with conn.cursor() as cur:
-            cur.execute("SELECT id, nombre, tipo_nicho, demo_activo, slug FROM tenants ORDER BY id ASC;")
-            tenants = [
-                {"id": r[0], "nombre": r[1], "tipo_nicho": r[2], "demo_activo": bool(r[3]), "slug": r[4]}
-                for r in cur.fetchall()
-            ]
+            mes_actual = _periodo_actual_str()
+            cur.execute(
+                """
+                SELECT id, nombre, tipo_nicho, demo_activo, slug
+                FROM tenants
+                ORDER BY id ASC;
+                """
+            )
+            tenants = []
+            for r in cur.fetchall():
+                uso_t = _resumen_uso_mensual(cur, r[0], mes_actual)
+                tenants.append({
+                    "id": r[0],
+                    "nombre": r[1],
+                    "tipo_nicho": r[2],
+                    "demo_activo": bool(r[3]),
+                    "slug": r[4],
+                    "uso_sms": uso_t,
+                })
+
+            uso_actual = _resumen_uso_mensual(cur, tenant_id, mes_actual)
 
             cols_citas = _cols_tabla(cur, "citas")
             tiene_fecha = "fecha" in cols_citas
@@ -1310,6 +1424,7 @@ def obtener_datos_panel(tenant_id: int):
 
             return {
                 "tenants": tenants,
+                "uso_sms": uso_actual,
                 "cobrado_hoy": float(fin[0] or 0),
                 "por_cobrar_hoy": float(fin[1] or 0),
                 "total_acumulado": float(fin[2] or 0),
@@ -1387,6 +1502,16 @@ def _renderizar_crm_nicho(
           </div>
         {% endif %}
 
+        {% if datos.uso_sms.estado == 'margen_alerta' %}
+          <div class="bg-amber-50 border border-amber-300 text-amber-900 text-sm rounded-2xl px-4 py-3 font-medium">
+            ⚠️ Margen de seguridad alcanzado ({{ datos.uso_sms.total }} / {{ datos.uso_sms.tope_mensual }} mensajes en {{ datos.uso_sms.periodo_mes }}). Quedan {{ datos.uso_sms.restantes_tope }} mensajes del tope mensual.
+          </div>
+        {% elif datos.uso_sms.estado == 'tope_superado' %}
+          <div class="bg-rose-50 border border-rose-300 text-rose-900 text-sm rounded-2xl px-4 py-3 font-medium">
+            🛑 Tope mensual de {{ datos.uso_sms.tope_mensual }} mensajes superado ({{ datos.uso_sms.total }} en {{ datos.uso_sms.periodo_mes }}, excedentes: {{ datos.uso_sms.excedentes }}).
+          </div>
+        {% endif %}
+
         <section class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
           <div class="bg-white rounded-2xl p-4 shadow-sm border border-slate-200/80">
             <p class="text-xs font-semibold text-slate-500 uppercase">Cobrado Hoy</p>
@@ -1404,11 +1529,13 @@ def _renderizar_crm_nicho(
             <p class="text-xs text-slate-400 mt-1">Histórico pagado en cuenta</p>
           </div>
           <div class="bg-white rounded-2xl p-4 shadow-sm border border-slate-200/80">
-            <p class="text-xs font-semibold text-slate-500 uppercase">Alertas Cancelación</p>
-            <p class="text-2xl font-extrabold {% if datos.alertas_cancelacion %}text-rose-600{% else %}text-slate-700{% endif %} mt-1">
-              {{ datos.alertas_cancelacion|length }}
+            <p class="text-xs font-semibold text-slate-500 uppercase">Mensajes Mes ({{ datos.uso_sms.periodo_mes }})</p>
+            <p class="text-2xl font-extrabold {% if datos.uso_sms.estado == 'tope_superado' %}text-rose-600{% elif datos.uso_sms.estado == 'margen_alerta' %}text-amber-600{% else %}text-slate-800{% endif %} mt-1">
+              {{ datos.uso_sms.total }} / {{ datos.uso_sms.tope_mensual }}
             </p>
-            <p class="text-xs text-slate-400 mt-1">Cupos liberados recientes</p>
+            <p class="text-xs text-slate-400 mt-1">
+              In: {{ datos.uso_sms.entrantes }} · Out: {{ datos.uso_sms.salientes }} · Margen: {{ datos.uso_sms.umbral_margen }}
+            </p>
           </div>
         </section>
 
@@ -1950,18 +2077,20 @@ def ruta_admin_ventas():
     conn = get_db_connection()
     try:
         with conn.cursor() as cur:
+            mes_actual = _periodo_actual_str()
             cur.execute("SELECT id, nombre, tipo_nicho, demo_activo, slug, codigo_acceso FROM tenants ORDER BY id ASC;")
-            nichos = [
-                {
+            nichos = []
+            for r in cur.fetchall():
+                uso_n = _resumen_uso_mensual(cur, r[0], mes_actual)
+                nichos.append({
                     "id": r[0],
                     "nombre": r[1],
                     "tipo_nicho": r[2],
                     "demo_activo": bool(r[3]),
                     "slug": r[4],
                     "codigo_acceso": r[5],
-                }
-                for r in cur.fetchall()
-            ]
+                    "uso_sms": uso_n,
+                })
     finally:
         conn.close()
 
@@ -2025,23 +2154,38 @@ def ruta_admin_ventas():
         </section>
 
         <section class="bg-white rounded-2xl shadow-sm border border-slate-200 overflow-hidden">
-          <div class="px-5 py-4 border-b border-slate-100">
+          <div class="px-5 py-4 border-b border-slate-100 flex items-center justify-between">
             <h2 class="font-bold text-slate-800">🏢 Nichos registrados ({{ nichos|length }})</h2>
+            <span class="text-xs text-slate-500">Margen aviso: 1.800 · Tope ref.: 2.000 msg/mes</span>
           </div>
           <div class="divide-y divide-slate-100">
             {% for n in nichos %}
             <div class="p-4 flex flex-col md:flex-row md:items-center md:justify-between gap-3">
               <div class="space-y-1">
-                <div class="flex items-center gap-2">
+                <div class="flex flex-wrap items-center gap-2">
                   <span class="font-bold text-slate-900">{{ n.nombre }}</span>
                   <span class="text-xs px-2 py-0.5 rounded-full bg-slate-100 text-slate-600">#{{ n.id }} · {{ n.tipo_nicho }}</span>
                   {% if n.demo_activo %}
                     <span class="text-xs px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-700 font-semibold">Demo activa</span>
                   {% endif %}
+                  {% if n.uso_sms.estado == 'tope_superado' %}
+                    <span class="text-xs px-2 py-0.5 rounded-full bg-rose-100 text-rose-700 font-semibold">
+                      {{ n.uso_sms.total }}/2.000 msg · Excedente {{ n.uso_sms.excedentes }}
+                    </span>
+                  {% elif n.uso_sms.estado == 'margen_alerta' %}
+                    <span class="text-xs px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 font-semibold">
+                      {{ n.uso_sms.total }}/2.000 msg · Margen 1.800
+                    </span>
+                  {% else %}
+                    <span class="text-xs px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 font-semibold">
+                      {{ n.uso_sms.total }}/2.000 msg
+                    </span>
+                  {% endif %}
                 </div>
                 <p class="text-xs text-slate-600">
                   Usuario / Negocio: <span class="font-semibold text-slate-800">{{ n.nombre }}</span>
                   · Contraseña: <span class="font-mono bg-slate-100 px-2 py-0.5 rounded text-slate-800">{{ n.codigo_acceso }}</span>
+                  · Mes {{ n.uso_sms.periodo_mes }} (In: {{ n.uso_sms.entrantes }} / Out: {{ n.uso_sms.salientes }})
                 </p>
               </div>
               <div class="flex items-center gap-2">
