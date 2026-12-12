@@ -1,8 +1,13 @@
+import hashlib
+import hmac
 import json
 import os
+import re
+import secrets
+import unicodedata
 from datetime import date, datetime, time, timedelta
 import psycopg2
-from flask import Blueprint, redirect, render_template_string, request
+from flask import Blueprint, make_response, redirect, render_template_string, request
 from twilio.twiml.messaging_response import MessagingResponse
 
 multi_bp = Blueprint("multi_bp", __name__)
@@ -19,6 +24,60 @@ def get_db_connection():
     if not database_url:
         raise RuntimeError("Falta la variable de entorno DATABASE_URL")
     return psycopg2.connect(database_url)
+
+
+def _secret_firma() -> str:
+    return os.environ.get("SECRET_KEY") or os.environ.get("ADMIN_KEY") or "clave-firma-multi-nicho"
+
+
+def _admin_key_esperada() -> str:
+    return os.environ.get("ADMIN_KEY") or "admin-demo-2026"
+
+
+def _normalizar_nombre(texto: str) -> str:
+    s = (texto or "").strip().lower()
+    s = unicodedata.normalize("NFKD", s)
+    s = "".join(ch for ch in s if not unicodedata.combining(ch))
+    s = re.sub(r"\s+", " ", s)
+    return s
+
+
+def _slugify(texto: str, fallback_id: int = 1) -> str:
+    base = re.sub(r"[^a-z0-9]+", "-", _normalizar_nombre(texto)).strip("-")
+    if not base:
+        base = f"negocio-{fallback_id}"
+    return base[:60]
+
+
+def _firmar_token_nicho(tenant_id: int, codigo_acceso: str) -> str:
+    payload = f"{tenant_id}:{codigo_acceso}"
+    firma = hmac.new(_secret_firma().encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).hexdigest()
+    return f"{tenant_id}.{firma}"
+
+
+def _verificar_token_nicho(token: str, tenant_id: int, codigo_acceso: str) -> bool:
+    if not token or "." not in token:
+        return False
+    partes = token.split(".", 1)
+    try:
+        tid_token = int(partes[0])
+    except ValueError:
+        return False
+    if tid_token != int(tenant_id):
+        return False
+    esperado = _firmar_token_nicho(tenant_id, codigo_acceso)
+    return hmac.compare_digest(token, esperado)
+
+
+def _firmar_token_admin() -> str:
+    clave = _admin_key_esperada()
+    return hmac.new(_secret_firma().encode("utf-8"), f"admin:{clave}".encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def _esta_autenticado_admin() -> bool:
+    token = request.cookies.get("admin_session", "")
+    esperado = _firmar_token_admin()
+    return bool(token) and hmac.compare_digest(token, esperado)
 
 
 def _cols_tabla(cur, tabla: str) -> set:
@@ -89,6 +148,64 @@ def _resolver_business_id_valido(cur, cols_citas: set, tenant_id: int):
     return None
 
 
+def _poblar_datos_base_nicho(cur, tid: int, tnombre: str, tnicho: str):
+    nicho_txt = (tnicho or "").lower()
+    nom_txt = (tnombre or "").lower()
+    es_salon_o_canina = (
+        "salon" in nicho_txt or "salón" in nicho_txt or "peluquer" in nicho_txt or "canin" in nicho_txt
+        or "salon" in nom_txt or "salón" in nom_txt or "peluquer" in nom_txt or "canin" in nom_txt
+    )
+
+    cur.execute("SELECT COUNT(*) FROM profesionales WHERE tenant_id = %s;", (tid,))
+    if cur.fetchone()[0] == 0:
+        if es_salon_o_canina:
+            cur.execute(
+                """
+                INSERT INTO profesionales (tenant_id, nombre, especialidad, hora_apertura, hora_cierre, paso_min, activo)
+                VALUES (%s, %s, %s, '08:00:00', '21:00:00', 30, TRUE);
+                """,
+                (tid, f"Estilista / Especialista {tnombre}", "Peluquería y Estética"),
+            )
+        else:
+            cur.execute(
+                """
+                INSERT INTO profesionales (tenant_id, nombre, especialidad, hora_apertura, hora_cierre, paso_min, activo)
+                VALUES (%s, %s, %s, '08:00:00', '19:00:00', 30, TRUE);
+                """,
+                (tid, f"Atención {tnombre}", "General"),
+            )
+
+    cond_srv = _condicion_cuenta(cur, "servicios")
+    cur.execute(f"SELECT COUNT(*) FROM servicios WHERE {cond_srv};", _params_cuenta(cur, "servicios", tid))
+    if cur.fetchone()[0] == 0:
+        if "canin" in nicho_txt or "canin" in nom_txt:
+            items_base = [
+                ("Baño y Secado Canino", 45, 35000),
+                ("Corte y Estética Canina", 60, 50000),
+                ("Profilaxis / Cuidado Especial", 40, 40000),
+            ]
+        elif "salon" in nicho_txt or "salón" in nicho_txt or "peluquer" in nicho_txt or "salon" in nom_txt or "salón" in nom_txt or "peluquer" in nom_txt:
+            items_base = [
+                ("Corte y Peinado", 40, 30000),
+                ("Trenzas / Peinado Extendido", 300, 180000),
+                ("Coloración / Tratamiento Capilar", 90, 85000),
+            ]
+        else:
+            items_base = [
+                ("Atención / Consulta Estándar", 30, 0),
+                ("Sesión / Valoración Extendida", 60, 0),
+                ("Reserva de Espacio / Trámite", 90, 0),
+            ]
+        for i_nom, i_dur, i_pre in items_base:
+            cur.execute(
+                """
+                INSERT INTO servicios (tenant_id, nombre, duracion_min, precio, activo)
+                VALUES (%s, %s, %s, %s, TRUE);
+                """,
+                (tid, i_nom, i_dur, i_pre),
+            )
+
+
 def inicializar_esquema_multi():
     conn = get_db_connection()
     try:
@@ -100,11 +217,15 @@ def inicializar_esquema_multi():
                         nombre TEXT NOT NULL,
                         tipo_nicho VARCHAR(40) NOT NULL DEFAULT 'general',
                         demo_activo BOOLEAN NOT NULL DEFAULT FALSE,
+                        slug VARCHAR(80),
+                        codigo_acceso VARCHAR(40),
                         creado TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                     );
                 """)
                 cur.execute("ALTER TABLE tenants ADD COLUMN IF NOT EXISTS demo_activo BOOLEAN NOT NULL DEFAULT FALSE;")
                 cur.execute("ALTER TABLE tenants ADD COLUMN IF NOT EXISTS tipo_nicho VARCHAR(40) NOT NULL DEFAULT 'general';")
+                cur.execute("ALTER TABLE tenants ADD COLUMN IF NOT EXISTS slug VARCHAR(80);")
+                cur.execute("ALTER TABLE tenants ADD COLUMN IF NOT EXISTS codigo_acceso VARCHAR(40);")
 
                 cur.execute("ALTER TABLE servicios ADD COLUMN IF NOT EXISTS tenant_id INTEGER;")
                 cur.execute("ALTER TABLE servicios ADD COLUMN IF NOT EXISTS duracion_min INTEGER NOT NULL DEFAULT 30;")
@@ -231,63 +352,160 @@ def inicializar_esquema_multi():
                         WHERE id = (SELECT id FROM tenants ORDER BY id ASC LIMIT 1);
                     """)
 
-                cur.execute("SELECT id, nombre, tipo_nicho FROM tenants;")
-                for tid, tnombre, tnicho in cur.fetchall():
-                    nicho_txt = (tnicho or "").lower()
-                    nom_txt = (tnombre or "").lower()
-                    es_salon_o_canina = (
-                        "salon" in nicho_txt or "salón" in nicho_txt or "peluquer" in nicho_txt or "canin" in nicho_txt
-                        or "salon" in nom_txt or "salón" in nom_txt or "peluquer" in nom_txt or "canin" in nom_txt
-                    )
+                cur.execute("SELECT id, nombre, tipo_nicho, slug, codigo_acceso FROM tenants ORDER BY id ASC;")
+                tenants_existentes = cur.fetchall()
+                slugs_usados = {r[3] for r in tenants_existentes if r[3]}
 
-                    cur.execute("SELECT COUNT(*) FROM profesionales WHERE tenant_id = %s;", (tid,))
-                    if cur.fetchone()[0] == 0:
-                        if es_salon_o_canina:
-                            cur.execute(
-                                """
-                                INSERT INTO profesionales (tenant_id, nombre, especialidad, hora_apertura, hora_cierre, paso_min, activo)
-                                VALUES (%s, %s, %s, '09:00:00', '20:30:00', 30, TRUE);
-                                """,
-                                (tid, f"Estilista / Especialista {tnombre}", "Peluquería y Estética"),
-                            )
-                        else:
-                            cur.execute(
-                                """
-                                INSERT INTO profesionales (tenant_id, nombre, especialidad, hora_apertura, hora_cierre, paso_min, activo)
-                                VALUES (%s, %s, %s, '08:00:00', '19:00:00', 30, TRUE);
-                                """,
-                                (tid, f"Atención {tnombre}", "General"),
-                            )
+                for tid, tnombre, tnicho, tslug, tcod in tenants_existentes:
+                    slug_final = tslug
+                    if not slug_final:
+                        base_slug = _slugify(tnombre, tid)
+                        candidato = base_slug if base_slug not in slugs_usados else f"{base_slug}-{tid}"
+                        slugs_usados.add(candidato)
+                        slug_final = candidato
 
-                    cond_srv = _condicion_cuenta(cur, "servicios")
-                    cur.execute(f"SELECT COUNT(*) FROM servicios WHERE {cond_srv};", _params_cuenta(cur, "servicios", tid))
-                    if cur.fetchone()[0] == 0:
-                        if "canin" in nicho_txt or "canin" in nom_txt:
-                            items_base = [
-                                ("Baño y Secado Canino", 45, 35000),
-                                ("Corte y Estética Canina", 60, 50000),
-                                ("Profilaxis / Cuidado Especial", 40, 40000),
-                            ]
-                        elif "salon" in nicho_txt or "salón" in nicho_txt or "peluquer" in nicho_txt or "salon" in nom_txt or "salón" in nom_txt or "peluquer" in nom_txt:
-                            items_base = [
-                                ("Corte y Peinado", 40, 30000),
-                                ("Coloración / Tratamiento Capilar", 90, 85000),
-                                ("Manicure y Pedicure", 60, 45000),
-                            ]
-                        else:
-                            items_base = [
-                                ("Atención / Consulta Estándar", 30, 0),
-                                ("Sesión / Valoración Extendida", 60, 0),
-                                ("Reserva de Espacio / Trámite", 90, 0),
-                            ]
-                        for i_nom, i_dur, i_pre in items_base:
-                            cur.execute(
-                                """
-                                INSERT INTO servicios (tenant_id, nombre, duracion_min, precio, activo)
-                                VALUES (%s, %s, %s, %s, TRUE);
-                                """,
-                                (tid, i_nom, i_dur, i_pre),
-                            )
+                    cod_final = tcod if (tcod and str(tcod).strip()) else f"N{tid}-{secrets.token_hex(2).upper()}"
+                    if slug_final != tslug or cod_final != tcod:
+                        cur.execute(
+                            "UPDATE tenants SET slug = %s, codigo_acceso = %s WHERE id = %s;",
+                            (slug_final, cod_final, tid),
+                        )
+
+                    _poblar_datos_base_nicho(cur, tid, tnombre, tnicho)
+    finally:
+        conn.close()
+
+
+def crear_nicho_independiente(nombre: str, tipo_nicho: str = "general", codigo_acceso: str = "", marcar_demo: bool = False):
+    conn = get_db_connection()
+    try:
+        with conn:
+            with conn.cursor() as cur:
+                _sync_secuencia_tenants(cur)
+                cur.execute("SELECT COALESCE(MAX(id), 0) + 1 FROM tenants;")
+                nuevo_id = cur.fetchone()[0]
+
+                cur.execute("SELECT slug FROM tenants WHERE slug IS NOT NULL;")
+                slugs_usados = {r[0] for r in cur.fetchall()}
+                base_slug = _slugify(nombre, nuevo_id)
+                slug_final = base_slug if base_slug not in slugs_usados else f"{base_slug}-{nuevo_id}"
+
+                codigo_limpio = (codigo_acceso or "").strip()
+                if not codigo_limpio:
+                    codigo_limpio = f"N{nuevo_id}-{secrets.token_hex(2).upper()}"
+
+                if marcar_demo:
+                    cur.execute("UPDATE tenants SET demo_activo = FALSE;")
+
+                cur.execute(
+                    """
+                    INSERT INTO tenants (id, nombre, tipo_nicho, demo_activo, slug, codigo_acceso)
+                    VALUES (%s, %s, %s, %s, %s, %s);
+                    """,
+                    (nuevo_id, nombre.strip(), (tipo_nicho or "general").strip().lower(), bool(marcar_demo), slug_final, codigo_limpio),
+                )
+                _sync_secuencia_tenants(cur)
+                _poblar_datos_base_nicho(cur, nuevo_id, nombre.strip(), (tipo_nicho or "general").strip().lower())
+                return {"id": nuevo_id, "nombre": nombre.strip(), "slug": slug_final, "codigo_acceso": codigo_limpio}
+    finally:
+        conn.close()
+
+
+def buscar_nicho_por_nombre_y_clave(nombre_ingresado: str, clave_ingresada: str):
+    objetivo_norm = _normalizar_nombre(nombre_ingresado)
+    clave_limpia = (clave_ingresada or "").strip()
+    if not objetivo_norm or not clave_limpia:
+        return None
+
+    conn = get_db_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT id, nombre, tipo_nicho, slug, codigo_acceso, demo_activo FROM tenants ORDER BY id ASC;")
+            for tid, tnombre, tnicho, tslug, tcod, tdemo in cur.fetchall():
+                if _normalizar_nombre(tnombre) == objetivo_norm:
+                    clave_bd = (tcod or "").strip()
+                    if clave_bd and hmac.compare_digest(clave_limpia, clave_bd):
+                        return {
+                            "id": tid,
+                            "nombre": tnombre,
+                            "tipo_nicho": (tnicho or "general").lower(),
+                            "slug": tslug,
+                            "codigo_acceso": clave_bd,
+                            "demo_activo": bool(tdemo),
+                        }
+            return None
+    finally:
+        conn.close()
+
+
+def existe_nicho_por_nombre(nombre_ingresado: str) -> bool:
+    objetivo_norm = _normalizar_nombre(nombre_ingresado)
+    if not objetivo_norm:
+        return False
+    conn = get_db_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT nombre FROM tenants;")
+            for (tnombre,) in cur.fetchall():
+                if _normalizar_nombre(tnombre) == objetivo_norm:
+                    return True
+            return False
+    finally:
+        conn.close()
+
+
+def obtener_nicho_por_id(tenant_id: int):
+    conn = get_db_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT id, nombre, tipo_nicho, slug, codigo_acceso, demo_activo
+                FROM tenants
+                WHERE id = %s
+                LIMIT 1;
+                """,
+                (int(tenant_id),),
+            )
+            row = cur.fetchone()
+            if not row:
+                return None
+            return {
+                "id": row[0],
+                "nombre": row[1],
+                "tipo_nicho": (row[2] or "general").lower(),
+                "slug": row[3],
+                "codigo_acceso": row[4] or "",
+                "demo_activo": bool(row[5]),
+            }
+    finally:
+        conn.close()
+
+
+def obtener_nicho_por_slug(slug: str):
+    conn = get_db_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT id, nombre, tipo_nicho, slug, codigo_acceso, demo_activo
+                FROM tenants
+                WHERE LOWER(slug) = LOWER(%s)
+                LIMIT 1;
+                """,
+                (slug,),
+            )
+            row = cur.fetchone()
+            if not row:
+                return None
+            return {
+                "id": row[0],
+                "nombre": row[1],
+                "tipo_nicho": (row[2] or "general").lower(),
+                "slug": row[3],
+                "codigo_acceso": row[4] or "",
+                "demo_activo": bool(row[5]),
+            }
     finally:
         conn.close()
 
@@ -299,7 +517,7 @@ def etiqueta_fecha_corta(d: date) -> str:
 def obtener_tenant_activo(cur):
     cur.execute(
         """
-        SELECT id, nombre, tipo_nicho
+        SELECT id, nombre, tipo_nicho, slug
         FROM tenants
         WHERE demo_activo = TRUE
         ORDER BY id ASC
@@ -308,14 +526,14 @@ def obtener_tenant_activo(cur):
     )
     row = cur.fetchone()
     if row:
-        return {"id": row[0], "nombre": row[1], "tipo_nicho": (row[2] or "general").lower()}
+        return {"id": row[0], "nombre": row[1], "tipo_nicho": (row[2] or "general").lower(), "slug": row[3]}
 
-    cur.execute("SELECT id, nombre, tipo_nicho FROM tenants ORDER BY id ASC LIMIT 1;")
+    cur.execute("SELECT id, nombre, tipo_nicho, slug FROM tenants ORDER BY id ASC LIMIT 1;")
     fallback = cur.fetchone()
     if fallback:
-        return {"id": fallback[0], "nombre": fallback[1], "tipo_nicho": (fallback[2] or "general").lower()}
+        return {"id": fallback[0], "nombre": fallback[1], "tipo_nicho": (fallback[2] or "general").lower(), "slug": fallback[3]}
 
-    return {"id": 1, "nombre": "Cuenta Demo General", "tipo_nicho": "general"}
+    return {"id": 1, "nombre": "Cuenta Demo General", "tipo_nicho": "general", "slug": "cuenta-demo-general"}
 
 
 def cambiar_tenant_demo(tenant_id_elegido: int):
@@ -338,7 +556,7 @@ def obtener_horas_disponibles(
     fecha_obj: date,
     duracion_min: int,
     apertura_defecto: time = time(8, 0),
-    cierre_defecto: time = time(19, 0),
+    cierre_defecto: time = time(21, 0),
     paso_defecto: int = 30,
 ):
     duracion = timedelta(minutes=max(15, int(duracion_min or 30)))
@@ -559,7 +777,7 @@ def _menu_principal_texto(tenant: dict) -> str:
     )
 
 
-def procesar_mensaje_whatsapp(telefono: str, cuerpo_mensaje: str) -> str:
+def procesar_mensaje_whatsapp(telefono: str, cuerpo_mensaje: str, tenant_id_forzado: int = None) -> str:
     texto = (cuerpo_mensaje or "").strip()
     cmd = texto.lower()
 
@@ -568,7 +786,16 @@ def procesar_mensaje_whatsapp(telefono: str, cuerpo_mensaje: str) -> str:
     try:
         with conn:
             with conn.cursor() as cur:
-                tenant = obtener_tenant_activo(cur)
+                if tenant_id_forzado is not None:
+                    cur.execute("SELECT id, nombre, tipo_nicho, slug FROM tenants WHERE id = %s;", (int(tenant_id_forzado),))
+                    r_t = cur.fetchone()
+                    tenant = (
+                        {"id": r_t[0], "nombre": r_t[1], "tipo_nicho": (r_t[2] or "general").lower(), "slug": r_t[3]}
+                        if r_t else obtener_tenant_activo(cur)
+                    )
+                else:
+                    tenant = obtener_tenant_activo(cur)
+
                 tenant_id = tenant["id"]
                 paso, datos = _cargar_sesion(cur, telefono, tenant_id)
 
@@ -984,9 +1211,9 @@ def obtener_datos_panel(tenant_id: int):
     conn = get_db_connection()
     try:
         with conn.cursor() as cur:
-            cur.execute("SELECT id, nombre, tipo_nicho, demo_activo FROM tenants ORDER BY id ASC;")
+            cur.execute("SELECT id, nombre, tipo_nicho, demo_activo, slug FROM tenants ORDER BY id ASC;")
             tenants = [
-                {"id": r[0], "nombre": r[1], "tipo_nicho": r[2], "demo_activo": bool(r[3])}
+                {"id": r[0], "nombre": r[1], "tipo_nicho": r[2], "demo_activo": bool(r[3]), "slug": r[4]}
                 for r in cur.fetchall()
             ]
 
@@ -1076,45 +1303,14 @@ def obtener_datos_panel(tenant_id: int):
         conn.close()
 
 
-@multi_bp.route("/admin/cambiar-demo", methods=["POST"])
-def ruta_cambiar_demo():
-    tenant_id_elegido = request.form.get("tenant_id")
-    if tenant_id_elegido:
-        cambiar_tenant_demo(int(tenant_id_elegido))
-    return redirect("/panel-demo")
-
-
-@multi_bp.route("/admin/cita-accion", methods=["POST"])
-def ruta_cita_accion():
-    tenant_id = int(request.form.get("tenant_id", 0))
-    cita_id = int(request.form.get("cita_id", 0))
-    accion = request.form.get("accion", "")
-    if tenant_id and accion:
-        actualizar_estado_cita_crm(tenant_id, cita_id, accion)
-    return redirect("/panel-demo")
-
-
-@multi_bp.route("/panel-demo")
-def ruta_panel_demo():
-    inicializar_esquema_multi()
-    conn = get_db_connection()
-    try:
-        with conn.cursor() as cur:
-            tenant = obtener_tenant_activo(cur)
-    finally:
-        conn.close()
-
-    datos = obtener_datos_panel(tenant["id"])
-    bi = obtener_analitica_bi(tenant["id"])
-    pqrs_lista = obtener_pqrs_panel(tenant["id"])
-
+def _renderizar_crm_nicho(tenant: dict, datos: dict, bi: dict, pqrs_lista: list, modo_demo_selector: bool = False):
     html = """
     <!doctype html>
     <html lang="es">
     <head>
       <meta charset="utf-8">
       <meta name="viewport" content="width=device-width, initial-scale=1">
-      <title>CRM Operativo · {{ tenant.nombre }}</title>
+      <title>CRM · {{ tenant.nombre }}</title>
       <script src="https://cdn.tailwindcss.com"></script>
       <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
     </head>
@@ -1122,15 +1318,16 @@ def ruta_panel_demo():
       <header class="bg-gradient-to-r from-slate-950 via-slate-900 to-indigo-950 text-white shadow-lg border-b border-slate-800">
         <div class="max-w-5xl mx-auto px-4 py-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
           <div>
-            <span class="text-xs uppercase tracking-wider text-emerald-400 font-semibold">Motor Operativo por Cliente</span>
+            <span class="text-xs uppercase tracking-wider text-emerald-400 font-semibold">Espacio Independiente del Negocio</span>
             <h1 class="text-xl font-bold flex items-center gap-2 mt-0.5">
               {{ tenant.nombre }}
               <span class="text-xs px-2.5 py-0.5 rounded-full bg-indigo-500/20 border border-indigo-400/30 text-indigo-200">
-                Cuenta #{{ tenant.id }}
+                Nicho #{{ tenant.id }}
               </span>
             </h1>
           </div>
 
+          {% if modo_demo_selector %}
           <form action="/admin/cambiar-demo" method="POST" class="flex items-center gap-2">
             <select name="tenant_id" class="bg-slate-800/90 text-white text-sm rounded-xl px-3 py-2 border border-slate-700 focus:outline-none focus:border-emerald-400">
               {% for t in datos.tenants %}
@@ -1143,6 +1340,13 @@ def ruta_panel_demo():
               Cambiar
             </button>
           </form>
+          {% else %}
+          <div class="flex items-center gap-2">
+            <span class="text-xs text-slate-300 bg-white/10 px-3 py-1.5 rounded-xl border border-white/10">
+              Cuenta aislada · {{ tenant.nombre }}
+            </span>
+          </div>
+          {% endif %}
         </div>
       </header>
 
@@ -1206,6 +1410,7 @@ def ruta_panel_demo():
             <h2 class="text-sm font-bold text-rose-800">🔔 Alertas de cancelación recientes</h2>
             <form action="/admin/cita-accion" method="POST">
               <input type="hidden" name="tenant_id" value="{{ tenant.id }}">
+              <input type="hidden" name="slug" value="{{ tenant.slug or '' }}">
               <input type="hidden" name="cita_id" value="0">
               <input type="hidden" name="accion" value="limpiar_alertas">
               <button type="submit" class="text-xs bg-rose-600 hover:bg-rose-700 text-white px-3 py-1 rounded-lg font-medium transition">Marcar vistas</button>
@@ -1256,6 +1461,7 @@ def ruta_panel_demo():
                 {% if not c.pagado %}
                 <form action="/admin/cita-accion" method="POST">
                   <input type="hidden" name="tenant_id" value="{{ tenant.id }}">
+                  <input type="hidden" name="slug" value="{{ tenant.slug or '' }}">
                   <input type="hidden" name="cita_id" value="{{ c.id }}">
                   <input type="hidden" name="accion" value="pagar">
                   <button type="submit" class="text-xs bg-emerald-600 hover:bg-emerald-700 text-white px-3 py-1.5 rounded-lg font-medium transition">Cobrar</button>
@@ -1263,6 +1469,7 @@ def ruta_panel_demo():
                 {% endif %}
                 <form action="/admin/cita-accion" method="POST">
                   <input type="hidden" name="tenant_id" value="{{ tenant.id }}">
+                  <input type="hidden" name="slug" value="{{ tenant.slug or '' }}">
                   <input type="hidden" name="cita_id" value="{{ c.id }}">
                   <input type="hidden" name="accion" value="cancelar">
                   <button type="submit" class="text-xs bg-slate-200 hover:bg-rose-600 hover:text-white text-slate-700 px-3 py-1.5 rounded-lg font-medium transition">Cancelar</button>
@@ -1333,7 +1540,434 @@ def ruta_panel_demo():
     </body>
     </html>
     """
-    return render_template_string(html, tenant=tenant, datos=datos, bi=bi, pqrs_lista=pqrs_lista)
+    return render_template_string(html, tenant=tenant, datos=datos, bi=bi, pqrs_lista=pqrs_lista, modo_demo_selector=modo_demo_selector)
+
+
+def _renderizar_tarjeta_acceso_negocio(error_msg: str = None, modo_registro: bool = False, info_msg: str = None):
+    html = """
+    <!doctype html>
+    <html lang="es">
+    <head>
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width, initial-scale=1">
+      <title>Acceso al Panel del Negocio</title>
+      <script src="https://cdn.tailwindcss.com"></script>
+    </head>
+    <body class="bg-slate-200/70 min-h-screen flex items-center justify-center p-4">
+      <div class="bg-white rounded-2xl p-6 w-full max-w-sm shadow-md border border-slate-200 space-y-4">
+        <h1 class="text-xl font-bold text-slate-900 flex items-center gap-2">
+          <span>🔒</span>
+          <span>{{ "Registrar nuevo negocio" if modo_registro else "Acceso al Panel del Negocio" }}</span>
+        </h1>
+
+        {% if error_msg %}
+          <div class="bg-rose-50 border border-rose-200 text-rose-700 text-xs rounded-lg px-3 py-2">
+            {{ error_msg }}
+          </div>
+        {% endif %}
+
+        {% if info_msg %}
+          <div class="bg-emerald-50 border border-emerald-200 text-emerald-700 text-xs rounded-lg px-3 py-2">
+            {{ info_msg }}
+          </div>
+        {% endif %}
+
+        {% if modo_registro %}
+          <form method="POST" class="space-y-3">
+            <input type="hidden" name="accion_form" value="registrar">
+            <div>
+              <label class="block text-sm font-medium text-slate-800 mb-1">Usuario / Negocio:</label>
+              <input type="text" name="usuario_negocio" required autofocus placeholder="Ej. Salón Estilo"
+                class="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm text-slate-900 focus:outline-none focus:border-blue-600">
+            </div>
+            <div>
+              <label class="block text-sm font-medium text-slate-800 mb-1">Tipo de negocio:</label>
+              <select name="tipo_nicho"
+                class="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm text-slate-900 bg-white focus:outline-none focus:border-blue-600">
+                <option value="salon">Salón / Peinados</option>
+                <option value="canino">Estética Canina</option>
+                <option value="conjunto">Conjunto / Administración</option>
+                <option value="general">General</option>
+              </select>
+            </div>
+            <div>
+              <label class="block text-sm font-medium text-slate-800 mb-1">Contraseña:</label>
+              <input type="password" name="contrasena" required
+                class="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm text-slate-900 focus:outline-none focus:border-blue-600">
+            </div>
+            <button type="submit" class="bg-blue-600 hover:bg-blue-700 text-white font-medium text-sm px-4 py-2.5 rounded-lg transition">
+              Crear y Entrar al Panel
+            </button>
+          </form>
+          <div class="pt-1">
+            <a href="/negocio" class="text-sm text-blue-600 hover:underline font-medium">Volver a iniciar sesión</a>
+          </div>
+        {% else %}
+          <form method="POST" class="space-y-3">
+            <input type="hidden" name="accion_form" value="login">
+            <div>
+              <label class="block text-sm font-medium text-slate-800 mb-1">Usuario / Negocio:</label>
+              <input type="text" name="usuario_negocio" required autofocus
+                class="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm text-slate-900 focus:outline-none focus:border-blue-600">
+            </div>
+            <div>
+              <label class="block text-sm font-medium text-slate-800 mb-1">Contraseña:</label>
+              <input type="password" name="contrasena" required
+                class="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm text-slate-900 focus:outline-none focus:border-blue-600">
+            </div>
+            <button type="submit" class="bg-blue-600 hover:bg-blue-700 text-white font-medium text-sm px-4 py-2.5 rounded-lg transition">
+              Entrar al Panel
+            </button>
+          </form>
+          <div class="pt-1">
+            <a href="/negocio?registrar=1" class="text-sm text-blue-600 hover:underline font-medium">Registrar nuevo negocio</a>
+          </div>
+        {% endif %}
+      </div>
+    </body>
+    </html>
+    """
+    return render_template_string(html, error_msg=error_msg, modo_registro=modo_registro, info_msg=info_msg)
+
+
+@multi_bp.route("/negocio", methods=["GET", "POST"])
+def ruta_acceso_por_nombre_y_clave():
+    inicializar_esquema_multi()
+    error_msg = None
+    info_msg = None
+    modo_registro = request.args.get("registrar") == "1"
+
+    if request.method == "POST":
+        accion_form = request.form.get("accion_form", "login")
+        usuario_negocio = (request.form.get("usuario_negocio") or "").strip()
+        contrasena = (request.form.get("contrasena") or "").strip()
+
+        if accion_form == "registrar":
+            modo_registro = True
+            tipo_nicho = (request.form.get("tipo_nicho") or "general").strip()
+            if not usuario_negocio or not contrasena:
+                error_msg = "Completa el nombre del negocio y una contraseña."
+            elif existe_nicho_por_nombre(usuario_negocio):
+                error_msg = "Ya existe un negocio registrado con ese nombre."
+            else:
+                creado = crear_nicho_independiente(usuario_negocio, tipo_nicho, contrasena, marcar_demo=False)
+                nicho = obtener_nicho_por_id(creado["id"])
+                datos = obtener_datos_panel(nicho["id"])
+                bi = obtener_analitica_bi(nicho["id"])
+                pqrs_lista = obtener_pqrs_panel(nicho["id"])
+                resp = make_response(_renderizar_crm_nicho(nicho, datos, bi, pqrs_lista, modo_demo_selector=False))
+                resp.set_cookie("nicho_sesion_id", str(nicho["id"]), httponly=True, samesite="Lax", max_age=86400 * 7)
+                resp.set_cookie(f"nicho_auth_{nicho['id']}", _firmar_token_nicho(nicho["id"], nicho["codigo_acceso"]), httponly=True, samesite="Lax", max_age=86400 * 7)
+                return resp
+        else:
+            nicho = buscar_nicho_por_nombre_y_clave(usuario_negocio, contrasena)
+            if nicho:
+                datos = obtener_datos_panel(nicho["id"])
+                bi = obtener_analitica_bi(nicho["id"])
+                pqrs_lista = obtener_pqrs_panel(nicho["id"])
+                resp = make_response(_renderizar_crm_nicho(nicho, datos, bi, pqrs_lista, modo_demo_selector=False))
+                resp.set_cookie("nicho_sesion_id", str(nicho["id"]), httponly=True, samesite="Lax", max_age=86400 * 7)
+                resp.set_cookie(f"nicho_auth_{nicho['id']}", _firmar_token_nicho(nicho["id"], nicho["codigo_acceso"]), httponly=True, samesite="Lax", max_age=86400 * 7)
+                return resp
+            error_msg = "Usuario / Negocio o contraseña incorrectos."
+
+    nicho_sesion_raw = request.cookies.get("nicho_sesion_id", "")
+    if not modo_registro and nicho_sesion_raw.isdigit():
+        nicho_actual = obtener_nicho_por_id(int(nicho_sesion_raw))
+        if nicho_actual and _verificar_token_nicho(
+            request.cookies.get(f"nicho_auth_{nicho_actual['id']}", ""),
+            nicho_actual["id"],
+            nicho_actual["codigo_acceso"],
+        ):
+            datos = obtener_datos_panel(nicho_actual["id"])
+            bi = obtener_analitica_bi(nicho_actual["id"])
+            pqrs_lista = obtener_pqrs_panel(nicho_actual["id"])
+            return _renderizar_crm_nicho(nicho_actual, datos, bi, pqrs_lista, modo_demo_selector=False)
+
+    return _renderizar_tarjeta_acceso_negocio(error_msg=error_msg, modo_registro=modo_registro, info_msg=info_msg)
+
+
+@multi_bp.route("/negocio/<slug>", methods=["GET", "POST"])
+def ruta_negocio_independiente(slug: str):
+    inicializar_esquema_multi()
+    nicho = obtener_nicho_por_slug(slug)
+    if not nicho:
+        return "Negocio no encontrado.", 404
+
+    cookie_name = f"nicho_auth_{nicho['id']}"
+    error_msg = None
+
+    if request.method == "POST":
+        codigo_ingresado = (request.form.get("codigo_acceso") or request.form.get("contrasena") or "").strip()
+        if codigo_ingresado and hmac.compare_digest(codigo_ingresado, nicho["codigo_acceso"]):
+            datos = obtener_datos_panel(nicho["id"])
+            bi = obtener_analitica_bi(nicho["id"])
+            pqrs_lista = obtener_pqrs_panel(nicho["id"])
+            resp = make_response(_renderizar_crm_nicho(nicho, datos, bi, pqrs_lista, modo_demo_selector=False))
+            resp.set_cookie("nicho_sesion_id", str(nicho["id"]), httponly=True, samesite="Lax", max_age=86400 * 7)
+            resp.set_cookie(cookie_name, _firmar_token_nicho(nicho["id"], nicho["codigo_acceso"]), httponly=True, samesite="Lax", max_age=86400 * 7)
+            return resp
+        error_msg = "Contraseña incorrecta para este negocio."
+
+    token_actual = request.cookies.get(cookie_name, "")
+    if _verificar_token_nicho(token_actual, nicho["id"], nicho["codigo_acceso"]):
+        datos = obtener_datos_panel(nicho["id"])
+        bi = obtener_analitica_bi(nicho["id"])
+        pqrs_lista = obtener_pqrs_panel(nicho["id"])
+        return _renderizar_crm_nicho(nicho, datos, bi, pqrs_lista, modo_demo_selector=False)
+
+    login_html = """
+    <!doctype html>
+    <html lang="es">
+    <head>
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width, initial-scale=1">
+      <title>Acceso · {{ nicho.nombre }}</title>
+      <script src="https://cdn.tailwindcss.com"></script>
+    </head>
+    <body class="bg-slate-200/70 min-h-screen flex items-center justify-center p-4">
+      <div class="bg-white rounded-2xl p-6 w-full max-w-sm shadow-md border border-slate-200 space-y-4">
+        <h1 class="text-xl font-bold text-slate-900">🔒 Acceso · {{ nicho.nombre }}</h1>
+        {% if error_msg %}
+          <div class="bg-rose-50 border border-rose-200 text-rose-700 text-xs rounded-lg px-3 py-2">{{ error_msg }}</div>
+        {% endif %}
+        <form method="POST" class="space-y-3">
+          <div>
+            <label class="block text-sm font-medium text-slate-800 mb-1">Contraseña:</label>
+            <input type="password" name="codigo_acceso" required autofocus
+              class="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm text-slate-900 focus:outline-none focus:border-blue-600">
+          </div>
+          <button type="submit" class="bg-blue-600 hover:bg-blue-700 text-white font-medium text-sm px-4 py-2.5 rounded-lg transition">
+            Entrar al Panel
+          </button>
+        </form>
+      </div>
+    </body>
+    </html>
+    """
+    return render_template_string(login_html, nicho=nicho, error_msg=error_msg)
+
+
+@multi_bp.route("/admin", methods=["GET", "POST"])
+def ruta_admin_ventas():
+    inicializar_esquema_multi()
+    error_login = None
+
+    if request.method == "POST" and request.form.get("accion_auth") == "login":
+        clave = (request.form.get("clave_admin") or "").strip()
+        if hmac.compare_digest(clave, _admin_key_esperada()):
+            resp = redirect("/admin")
+            resp.set_cookie("admin_session", _firmar_token_admin(), httponly=True, samesite="Lax", max_age=86400 * 7)
+            return resp
+        error_login = "Clave de administración incorrecta."
+
+    if not _esta_autenticado_admin():
+        admin_login_html = """
+        <!doctype html>
+        <html lang="es">
+        <head>
+          <meta charset="utf-8">
+          <meta name="viewport" content="width=device-width, initial-scale=1">
+          <title>Consola de Ventas y Nichos</title>
+          <script src="https://cdn.tailwindcss.com"></script>
+        </head>
+        <body class="bg-slate-950 text-white min-h-screen flex items-center justify-center p-4">
+          <div class="bg-slate-900 border border-slate-800 rounded-2xl p-6 w-full max-w-sm shadow-xl space-y-4">
+            <div>
+              <span class="text-xs uppercase tracking-wider text-indigo-400 font-semibold">Administración y Ventas</span>
+              <h1 class="text-xl font-bold mt-1">Gestión de Nichos</h1>
+              <p class="text-xs text-slate-400 mt-1">Crea cuentas independientes para cada cliente y gestiona tu demo de venta.</p>
+            </div>
+            {% if error_login %}
+              <div class="bg-rose-500/15 border border-rose-500/40 text-rose-200 text-xs rounded-xl px-3 py-2">{{ error_login }}</div>
+            {% endif %}
+            <form method="POST" class="space-y-3">
+              <input type="hidden" name="accion_auth" value="login">
+              <div>
+                <label class="block text-xs text-slate-300 mb-1">Clave de administrador</label>
+                <input type="password" name="clave_admin" required autofocus
+                  class="w-full bg-slate-800 border border-slate-700 rounded-xl px-3 py-2 text-sm text-white focus:outline-none focus:border-indigo-400">
+              </div>
+              <button type="submit" class="w-full bg-indigo-500 hover:bg-indigo-400 text-white font-semibold text-sm py-2.5 rounded-xl transition">
+                Ingresar a consola
+              </button>
+            </form>
+          </div>
+        </body>
+        </html>
+        """
+        return render_template_string(admin_login_html, error_login=error_login)
+
+    if request.method == "POST":
+        accion = request.form.get("accion", "")
+        if accion == "crear_nicho":
+            nombre_nuevo = (request.form.get("nombre") or "").strip()
+            tipo_nuevo = (request.form.get("tipo_nicho") or "general").strip()
+            codigo_nuevo = (request.form.get("codigo_acceso") or "").strip()
+            marcar_demo = request.form.get("marcar_demo") == "1"
+            if nombre_nuevo:
+                crear_nicho_independiente(nombre_nuevo, tipo_nuevo, codigo_nuevo, marcar_demo=marcar_demo)
+        elif accion == "activar_demo":
+            tid_demo = request.form.get("tenant_id")
+            if tid_demo:
+                cambiar_tenant_demo(int(tid_demo))
+        return redirect("/admin")
+
+    conn = get_db_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT id, nombre, tipo_nicho, demo_activo, slug, codigo_acceso FROM tenants ORDER BY id ASC;")
+            nichos = [
+                {
+                    "id": r[0],
+                    "nombre": r[1],
+                    "tipo_nicho": r[2],
+                    "demo_activo": bool(r[3]),
+                    "slug": r[4],
+                    "codigo_acceso": r[5],
+                }
+                for r in cur.fetchall()
+            ]
+    finally:
+        conn.close()
+
+    admin_html = """
+    <!doctype html>
+    <html lang="es">
+    <head>
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width, initial-scale=1">
+      <title>Consola de Nichos y Ventas</title>
+      <script src="https://cdn.tailwindcss.com"></script>
+    </head>
+    <body class="bg-slate-100 text-slate-800 antialiased">
+      <header class="bg-slate-950 text-white border-b border-slate-800">
+        <div class="max-w-5xl mx-auto px-4 py-4 flex items-center justify-between">
+          <div>
+            <span class="text-xs uppercase tracking-wider text-indigo-400 font-semibold">Consola Comercial</span>
+            <h1 class="text-xl font-bold">Nichos Independientes y Demo de Venta</h1>
+          </div>
+          <div class="flex items-center gap-2">
+            <a href="/negocio" class="text-xs bg-emerald-500/20 text-emerald-300 border border-emerald-400/30 hover:bg-emerald-500/30 px-3 py-1.5 rounded-xl transition">Ingreso /negocio</a>
+            <a href="/panel-demo" class="text-xs bg-white/10 hover:bg-white/20 px-3 py-1.5 rounded-xl transition">Ver /panel-demo</a>
+          </div>
+        </div>
+      </header>
+
+      <main class="max-w-5xl mx-auto px-4 py-6 space-y-6">
+        <section class="bg-white rounded-2xl p-5 shadow-sm border border-slate-200">
+          <h2 class="font-bold text-slate-800 mb-3">➕ Crear nuevo nicho independiente para cliente</h2>
+          <form method="POST" class="grid grid-cols-1 sm:grid-cols-4 gap-3 items-end">
+            <input type="hidden" name="accion" value="crear_nicho">
+            <div>
+              <label class="block text-xs font-semibold text-slate-600 mb-1">Usuario / Negocio</label>
+              <input type="text" name="nombre" required placeholder="Ej. Salón Estilo"
+                class="w-full border border-slate-300 rounded-xl px-3 py-2 text-sm">
+            </div>
+            <div>
+              <label class="block text-xs font-semibold text-slate-600 mb-1">Tipo de nicho</label>
+              <select name="tipo_nicho" class="w-full border border-slate-300 rounded-xl px-3 py-2 text-sm bg-white">
+                <option value="salon">Salón / Peinados</option>
+                <option value="canino">Estética Canina</option>
+                <option value="conjunto">Conjunto / Administración</option>
+                <option value="general">General / Consultorio</option>
+              </select>
+            </div>
+            <div>
+              <label class="block text-xs font-semibold text-slate-600 mb-1">Contraseña</label>
+              <input type="text" name="codigo_acceso" placeholder="Ej. estilo123 (auto si vacío)"
+                class="w-full border border-slate-300 rounded-xl px-3 py-2 text-sm">
+            </div>
+            <div class="flex items-center gap-3">
+              <label class="flex items-center gap-1.5 text-xs text-slate-700">
+                <input type="checkbox" name="marcar_demo" value="1" class="rounded">
+                Demo activa
+              </label>
+              <button type="submit" class="bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold px-4 py-2 rounded-xl transition">
+                Crear
+              </button>
+            </div>
+          </form>
+        </section>
+
+        <section class="bg-white rounded-2xl shadow-sm border border-slate-200 overflow-hidden">
+          <div class="px-5 py-4 border-b border-slate-100">
+            <h2 class="font-bold text-slate-800">🏢 Nichos registrados ({{ nichos|length }})</h2>
+          </div>
+          <div class="divide-y divide-slate-100">
+            {% for n in nichos %}
+            <div class="p-4 flex flex-col md:flex-row md:items-center md:justify-between gap-3">
+              <div class="space-y-1">
+                <div class="flex items-center gap-2">
+                  <span class="font-bold text-slate-900">{{ n.nombre }}</span>
+                  <span class="text-xs px-2 py-0.5 rounded-full bg-slate-100 text-slate-600">#{{ n.id }} · {{ n.tipo_nicho }}</span>
+                  {% if n.demo_activo %}
+                    <span class="text-xs px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-700 font-semibold">Demo activa</span>
+                  {% endif %}
+                </div>
+                <p class="text-xs text-slate-600">
+                  Usuario / Negocio: <span class="font-semibold text-slate-800">{{ n.nombre }}</span>
+                  · Contraseña: <span class="font-mono bg-slate-100 px-2 py-0.5 rounded text-slate-800">{{ n.codigo_acceso }}</span>
+                </p>
+              </div>
+              <div class="flex items-center gap-2">
+                <a href="/negocio" class="text-xs bg-indigo-600 hover:bg-indigo-700 text-white px-3 py-1.5 rounded-lg font-medium transition">
+                  Probar ingreso
+                </a>
+                <form method="POST">
+                  <input type="hidden" name="accion" value="activar_demo">
+                  <input type="hidden" name="tenant_id" value="{{ n.id }}">
+                  <button type="submit" class="text-xs bg-slate-200 hover:bg-slate-300 text-slate-800 px-3 py-1.5 rounded-lg font-medium transition">
+                    Usar como demo
+                  </button>
+                </form>
+              </div>
+            </div>
+            {% endfor %}
+          </div>
+        </section>
+      </main>
+    </body>
+    </html>
+    """
+    return render_template_string(admin_html, nichos=nichos)
+
+
+@multi_bp.route("/admin/cambiar-demo", methods=["POST"])
+def ruta_cambiar_demo():
+    tenant_id_elegido = request.form.get("tenant_id")
+    if tenant_id_elegido:
+        cambiar_tenant_demo(int(tenant_id_elegido))
+    return redirect("/panel-demo")
+
+
+@multi_bp.route("/admin/cita-accion", methods=["POST"])
+def ruta_cita_accion():
+    tenant_id = int(request.form.get("tenant_id", 0))
+    cita_id = int(request.form.get("cita_id", 0))
+    accion = request.form.get("accion", "")
+    slug_retorno = (request.form.get("slug") or "").strip()
+    if tenant_id and accion:
+        actualizar_estado_cita_crm(tenant_id, cita_id, accion)
+    if slug_retorno:
+        return redirect(f"/negocio/{slug_retorno}")
+    return redirect("/panel-demo")
+
+
+@multi_bp.route("/panel-demo")
+def ruta_panel_demo():
+    inicializar_esquema_multi()
+    conn = get_db_connection()
+    try:
+        with conn.cursor() as cur:
+            tenant = obtener_tenant_activo(cur)
+    finally:
+        conn.close()
+
+    datos = obtener_datos_panel(tenant["id"])
+    bi = obtener_analitica_bi(tenant["id"])
+    pqrs_lista = obtener_pqrs_panel(tenant["id"])
+    return _renderizar_crm_nicho(tenant, datos, bi, pqrs_lista, modo_demo_selector=True)
 
 
 @multi_bp.route("/whatsapp/demo", methods=["POST"])
