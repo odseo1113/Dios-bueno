@@ -21,6 +21,25 @@ DIAS_ES = ["Lun", "Mar", "Mié", "Jue", "Vie", "Sáb", "Dom"]
 UMBRAL_MARGEN_SMS = 1800
 TOPE_MENSUAL_SMS = 2000
 
+SERVICIOS_CANINOS_BASE = [
+    ("Baño Completo", 45, 60000),
+    ("Corte y Estética Canina", 60, 75000),
+    ("Baño Medicado / Antipulgas", 50, 65000),
+    ("Profilaxis / Cuidado Especial", 40, 50000),
+]
+
+SERVICIOS_SALON_BASE = [
+    ("Corte y Peinado", 40, 30000),
+    ("Trenzas / Peinado Extendido", 300, 180000),
+    ("Coloración / Tratamiento Capilar", 90, 85000),
+]
+
+SERVICIOS_GENERAL_BASE = [
+    ("Atención / Consulta Estándar", 30, 0),
+    ("Sesión / Valoración Extendida", 60, 0),
+    ("Reserva de Espacio / Trámite", 90, 0),
+]
+
 
 def get_db_connection():
     database_url = os.environ.get("DATABASE_URL")
@@ -57,6 +76,30 @@ def _slugify(texto: str, fallback_id: int = 1) -> str:
     if not base:
         base = f"negocio-{fallback_id}"
     return base[:60]
+
+
+def _es_nicho_canino(tnombre: str, tnicho: str) -> bool:
+    nicho_norm = _normalizar_nombre(tnicho)
+    nom_norm = _normalizar_nombre(tnombre)
+    return (
+        "canin" in nicho_norm
+        or "canin" in nom_norm
+        or "dog" in nom_norm
+        or "mascota" in nicho_norm
+        or "veterinar" in nicho_norm
+    )
+
+
+def _es_nicho_salon(tnombre: str, tnicho: str) -> bool:
+    nicho_norm = _normalizar_nombre(tnicho)
+    nom_norm = _normalizar_nombre(tnombre)
+    return (
+        "salon" in nicho_norm
+        or "peluquer" in nicho_norm
+        or "estetic" in nicho_norm
+        or "salon" in nom_norm
+        or "peluquer" in nom_norm
+    )
 
 
 def _firmar_token_nicho(tenant_id: int, codigo_acceso: str) -> str:
@@ -243,17 +286,71 @@ def _resumen_uso_mensual(cur, tenant_id: int, periodo: str = None) -> dict:
     }
 
 
-def _poblar_datos_base_nicho(cur, tid: int, tnombre: str, tnicho: str):
-    nicho_txt = (tnicho or "").lower()
-    nom_txt = (tnombre or "").lower()
-    es_salon_o_canina = (
-        "salon" in nicho_txt or "salón" in nicho_txt or "peluquer" in nicho_txt or "canin" in nicho_txt
-        or "salon" in nom_txt or "salón" in nom_txt or "peluquer" in nom_txt or "canin" in nom_txt
+def _sincronizar_servicios_nicho(cur, tid: int, items_esperados: list):
+    cond_srv = _condicion_cuenta(cur, "servicios")
+    p_srv = _params_cuenta(cur, "servicios", tid)
+
+    cur.execute(
+        f"""
+        SELECT id, nombre, duracion_min, precio, COALESCE(activo, TRUE)
+        FROM servicios
+        WHERE {cond_srv}
+        ORDER BY id ASC;
+        """,
+        p_srv,
     )
+    actuales = cur.fetchall()
+    nombres_esperados_norm = {_normalizar_nombre(nom) for nom, _, _ in items_esperados}
+
+    for srv_id, srv_nom, srv_dur, srv_pre, srv_act in actuales:
+        if _normalizar_nombre(srv_nom) not in nombres_esperados_norm and srv_act:
+            cur.execute("UPDATE servicios SET activo = FALSE WHERE id = %s;", (srv_id,))
+
+    actuales_por_nombre = {_normalizar_nombre(r[1]): r for r in actuales}
+    for i_nom, i_dur, i_pre in items_esperados:
+        clave = _normalizar_nombre(i_nom)
+        if clave in actuales_por_nombre:
+            srv_id = actuales_por_nombre[clave][0]
+            cur.execute(
+                """
+                UPDATE servicios
+                SET nombre = %s, duracion_min = %s, precio = %s, activo = TRUE
+                WHERE id = %s;
+                """,
+                (i_nom, i_dur, i_pre, srv_id),
+            )
+        else:
+            cur.execute(
+                """
+                INSERT INTO servicios (tenant_id, nombre, duracion_min, precio, activo)
+                VALUES (%s, %s, %s, %s, TRUE);
+                """,
+                (tid, i_nom, i_dur, i_pre),
+            )
+
+
+def _poblar_datos_base_nicho(cur, tid: int, tnombre: str, tnicho: str, forzar_sincronizacion: bool = False):
+    es_canino = _es_nicho_canino(tnombre, tnicho)
+    es_salon = _es_nicho_salon(tnombre, tnicho)
+
+    if es_canino and (tnicho or "").lower() != "canino":
+        cur.execute("UPDATE tenants SET tipo_nicho = 'canino' WHERE id = %s;", (tid,))
+        tnicho = "canino"
+    elif not es_canino and es_salon and (tnicho or "").lower() not in ("salon", "salón"):
+        cur.execute("UPDATE tenants SET tipo_nicho = 'salon' WHERE id = %s;", (tid,))
+        tnicho = "salon"
 
     cur.execute("SELECT COUNT(*) FROM profesionales WHERE tenant_id = %s;", (tid,))
     if cur.fetchone()[0] == 0:
-        if es_salon_o_canina:
+        if es_canino:
+            cur.execute(
+                """
+                INSERT INTO profesionales (tenant_id, nombre, especialidad, hora_apertura, hora_cierre, paso_min, activo)
+                VALUES (%s, %s, %s, '08:00:00', '20:00:00', 30, TRUE);
+                """,
+                (tid, f"Groomer / Estilista {tnombre}", "Estética y Cuidado Canino"),
+            )
+        elif es_salon:
             cur.execute(
                 """
                 INSERT INTO profesionales (tenant_id, nombre, especialidad, hora_apertura, hora_cierre, paso_min, activo)
@@ -270,35 +367,19 @@ def _poblar_datos_base_nicho(cur, tid: int, tnombre: str, tnicho: str):
                 (tid, f"Atención {tnombre}", "General"),
             )
 
+    if es_canino:
+        items_base = SERVICIOS_CANINOS_BASE
+    elif es_salon:
+        items_base = SERVICIOS_SALON_BASE
+    else:
+        items_base = SERVICIOS_GENERAL_BASE
+
     cond_srv = _condicion_cuenta(cur, "servicios")
     cur.execute(f"SELECT COUNT(*) FROM servicios WHERE {cond_srv};", _params_cuenta(cur, "servicios", tid))
-    if cur.fetchone()[0] == 0:
-        if "canin" in nicho_txt or "canin" in nom_txt:
-            items_base = [
-                ("Baño y Secado Canino", 45, 35000),
-                ("Corte y Estética Canina", 60, 50000),
-                ("Profilaxis / Cuidado Especial", 40, 40000),
-            ]
-        elif "salon" in nicho_txt or "salón" in nicho_txt or "peluquer" in nicho_txt or "salon" in nom_txt or "salón" in nom_txt or "peluquer" in nom_txt:
-            items_base = [
-                ("Corte y Peinado", 40, 30000),
-                ("Trenzas / Peinado Extendido", 300, 180000),
-                ("Coloración / Tratamiento Capilar", 90, 85000),
-            ]
-        else:
-            items_base = [
-                ("Atención / Consulta Estándar", 30, 0),
-                ("Sesión / Valoración Extendida", 60, 0),
-                ("Reserva de Espacio / Trámite", 90, 0),
-            ]
-        for i_nom, i_dur, i_pre in items_base:
-            cur.execute(
-                """
-                INSERT INTO servicios (tenant_id, nombre, duracion_min, precio, activo)
-                VALUES (%s, %s, %s, %s, TRUE);
-                """,
-                (tid, i_nom, i_dur, i_pre),
-            )
+    total_srv = int(cur.fetchone()[0] or 0)
+
+    if total_srv == 0 or forzar_sincronizacion or es_canino:
+        _sincronizar_servicios_nicho(cur, tid, items_base)
 
 
 def inicializar_esquema_multi():
@@ -443,7 +524,7 @@ def inicializar_esquema_multi():
                 if cur.fetchone()[0] == 0:
                     cur.execute("""
                         INSERT INTO tenants (nombre, tipo_nicho, demo_activo, slug, codigo_acceso)
-                        VALUES ('Peluquería Canina HappyDog', 'canino', TRUE, 'peluqueria-canina-happydog', 'CANINO2026');
+                        VALUES ('Peluquería canina', 'canino', TRUE, 'peluqueria-canina', 'CANINO2026');
                     """)
 
                 cur.execute("SELECT COUNT(*) FROM tenants WHERE demo_activo = TRUE;")
@@ -498,15 +579,19 @@ def crear_nicho_independiente(nombre: str, tipo_nicho: str = "general", codigo_a
                 if marcar_demo:
                     cur.execute("UPDATE tenants SET demo_activo = FALSE;")
 
+                nicho_limpio = (tipo_nicho or "general").strip().lower()
+                if _es_nicho_canino(nombre, nicho_limpio):
+                    nicho_limpio = "canino"
+
                 cur.execute(
                     """
                     INSERT INTO tenants (id, nombre, tipo_nicho, demo_activo, slug, codigo_acceso)
                     VALUES (%s, %s, %s, %s, %s, %s);
                     """,
-                    (nuevo_id, nombre.strip(), (tipo_nicho or "general").strip().lower(), bool(marcar_demo), slug_final, codigo_limpio),
+                    (nuevo_id, nombre.strip(), nicho_limpio, bool(marcar_demo), slug_final, codigo_limpio),
                 )
                 _sync_secuencia_tenants(cur)
-                _poblar_datos_base_nicho(cur, nuevo_id, nombre.strip(), (tipo_nicho or "general").strip().lower())
+                _poblar_datos_base_nicho(cur, nuevo_id, nombre.strip(), nicho_limpio, forzar_sincronizacion=True)
                 return {"id": nuevo_id, "nombre": nombre.strip(), "slug": slug_final, "codigo_acceso": codigo_limpio}
     finally:
         conn.close()
@@ -685,7 +770,7 @@ def obtener_tenant_activo(cur):
     if fallback:
         return {"id": fallback[0], "nombre": fallback[1], "tipo_nicho": (fallback[2] or "general").lower(), "slug": fallback[3]}
 
-    return {"id": 1, "nombre": "Peluquería Canina HappyDog", "tipo_nicho": "canino", "slug": "peluqueria-canina-happydog"}
+    return {"id": 1, "nombre": "Peluquería canina", "tipo_nicho": "canino", "slug": "peluqueria-canina"}
 
 
 def cambiar_tenant_demo(tenant_id_elegido: int):
@@ -840,6 +925,11 @@ def _formatear_duracion(duracion_min: int) -> str:
     return f"{duracion_min} min"
 
 
+def _formatear_precio_cop(precio) -> str:
+    val = int(round(float(precio or 0)))
+    return f"${val:,}".replace(",", ".")
+
+
 def formatear_calendario(titulo_servicio: str, duracion_min: int, dias: list) -> str:
     dur_txt = _formatear_duracion(duracion_min)
     lineas = [f"📅 *Disponibilidad — {titulo_servicio} ({dur_txt})*\n"]
@@ -907,12 +997,21 @@ def _listar_servicios(cur, tenant_id: int):
 
 def _menu_principal_texto(tenant: dict) -> str:
     nicho = (tenant.get("tipo_nicho") or "").lower()
-    nombre = (tenant.get("nombre") or "").lower()
-    if "canin" in nicho or "canin" in nombre:
-        subtitulo = "Cuidado y estética canina"
-    elif "salon" in nicho or "salón" in nicho or "peluquer" in nicho or "salon" in nombre or "salón" in nombre or "peluquer" in nombre:
+    nombre = (tenant.get("nombre") or "")
+    if _es_nicho_canino(nombre, nicho):
+        return (
+            f"🐾 *{tenant['nombre']}* — _Peluquería y estética canina_\n"
+            "¿En qué podemos ayudar a tu mascota hoy?\n\n"
+            "1. 🛁 *Agendar baño, corte o estética canina* (ej. Baño Completo $60.000)\n"
+            "2. 🔍 *Consultar turnos activos de mi mascota*\n"
+            "3. 📝 *Reportar novedad o solicitud*\n"
+            "4. 📋 *Ver estado de mis solicitudes*\n"
+            "5. ❌ *Cancelar mi último turno*\n\n"
+            "Escribe el *número* de la opción."
+        )
+    if _es_nicho_salon(nombre, nicho):
         subtitulo = "Salón y estética"
-    elif "conjunto" in nicho or "conjunto" in nombre:
+    elif "conjunto" in nicho or "conjunto" in _normalizar_nombre(nombre):
         subtitulo = "Gestión de reservas y novedades"
     else:
         subtitulo = "Atención y reservas"
@@ -944,12 +1043,16 @@ def _generar_respuesta_bot(cur, tenant: dict, telefono: str, texto: str, cmd: st
         if cmd == "1":
             servicios = _listar_servicios(cur, tenant_id)
             if not servicios:
-                return "Aún no hay opciones configuradas para esta cuenta."
-            lineas = ["Selecciona una opción:\n"]
+                return "Aún no hay servicios configurados para este negocio."
+            es_canino = _es_nicho_canino(tenant.get("nombre", ""), tenant.get("tipo_nicho", ""))
+            titulo = "🛁 *Servicios y tarifas de referencia (Peluquería canina):*\n" if es_canino else "Selecciona una opción:\n"
+            lineas = [titulo]
             for i, s in enumerate(servicios, start=1):
                 dur_txt = _formatear_duracion(s["duracion_min"])
-                lineas.append(f"{i}. *{s['nombre']}* — {dur_txt}")
-            lineas.append("\nResponde con el *número* (o *0* para volver).")
+                precio_num = float(s.get("precio") or 0)
+                precio_txt = f" — *{_formatear_precio_cop(precio_num)}*" if precio_num > 0 else ""
+                lineas.append(f"{i}. *{s['nombre']}* ({dur_txt}){precio_txt}")
+            lineas.append("\nResponde con el *número* del servicio (o *0* para volver).")
             _guardar_sesion(cur, telefono, tenant_id, "eligiendo_servicio", {})
             return "\n".join(lineas)
 
@@ -958,7 +1061,7 @@ def _generar_respuesta_bot(cur, tenant: dict, telefono: str, texto: str, cmd: st
 
         if cmd == "3":
             _guardar_sesion(cur, telefono, tenant_id, "esperando_unidad_pqrs", {})
-            return "Indica tu *referencia, área o identificación* (ej. *Apto 302 / Caso / Área*):"
+            return "Indica tu *referencia, nombre de mascota, área o identificación*:"
 
         if cmd == "4":
             return _ver_pqrs(cur, telefono, tenant_id)
@@ -1073,9 +1176,11 @@ def _generar_respuesta_bot(cur, tenant: dict, telefono: str, texto: str, cmd: st
         cur.fetchone()
         _guardar_sesion(cur, telefono, tenant_id, "menu", {})
 
+        tarifa_linea = f"• *Tarifa referencia:* {_formatear_precio_cop(monto)}\n" if monto > 0 else ""
         return (
             f"✅ *¡Turno #{numero_turno} confirmado en {tenant['nombre']}!*\n"
-            f"• *Servicio / Trámite:* {srv_nombre} ({_formatear_duracion(dur_min)})\n"
+            f"• *Servicio:* {srv_nombre} ({_formatear_duracion(dur_min)})\n"
+            f"{tarifa_linea}"
             f"• *Fecha:* {dia_sel.get('etiqueta')}\n"
             f"• *Horario:* {hora_sel['hora']} - {hora_sel['hora_fin']}\n"
             f"• *Estado:* Agendada\n\n"
@@ -1085,7 +1190,7 @@ def _generar_respuesta_bot(cur, tenant: dict, telefono: str, texto: str, cmd: st
     if paso == "esperando_unidad_pqrs":
         datos["unidad"] = texto
         _guardar_sesion(cur, telefono, tenant_id, "esperando_desc_pqrs", datos)
-        return "Describe brevemente tu solicitud, trámite o novedad:"
+        return "Describe brevemente tu solicitud, novedad o cuidado especial:"
 
     if paso == "esperando_desc_pqrs":
         unidad = datos.get("unidad", "General")
@@ -1129,6 +1234,8 @@ def procesar_mensaje_whatsapp(telefono: str, cuerpo_mensaje: str, tenant_id_forz
                 else:
                     tenant = obtener_tenant_activo(cur)
 
+                _poblar_datos_base_nicho(cur, tenant["id"], tenant["nombre"], tenant["tipo_nicho"])
+
                 tenant_id = tenant["id"]
                 _registrar_uso_mensaje(cur, tenant_id, entrantes=1, salientes=0)
 
@@ -1156,7 +1263,7 @@ def _ver_citas_activas(cur, telefono: str, tenant_id: int) -> str:
     )
     rows = cur.fetchall()
     if not rows:
-        return "No tienes turnos o reservas activas en este momento. Escribe *1* para agendar."
+        return "No tienes turnos activos en este momento. Escribe *1* para agendar."
     lineas = ["📌 *Tus turnos activos:*\n"]
     for n_turno, serv, h_ini, h_fin, est in rows:
         fin_str = h_fin.strftime("%H:%M") if h_fin else ""
@@ -1201,7 +1308,7 @@ def _cancelar_ultima_cita(cur, telefono: str, tenant_id: int) -> str:
     )
     row = cur.fetchone()
     if not row:
-        return "No encontré un turno o reserva activa para cancelar. Escribe *MENU* para volver."
+        return "No encontré un turno activo para cancelar. Escribe *MENU* para volver."
 
     cita_id, n_turno, serv, h_ini, h_fin = row
     cur.execute(
