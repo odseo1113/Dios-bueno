@@ -1899,13 +1899,28 @@ def _renderizar_crm_nicho(
           options: { responsive: true, maintainAspectRatio: false, scales: { y: { beginAtZero: true } } }
         });
 
+        const SCROLL_KEY = "crm_scroll_{{ tenant.id }}_{{ 'demo' if modo_demo_selector else 'negocio' }}";
+        const savedScroll = sessionStorage.getItem(SCROLL_KEY);
+        if (savedScroll !== null) {
+          window.scrollTo({ top: parseInt(savedScroll, 10) || 0, behavior: "instant" });
+          sessionStorage.removeItem(SCROLL_KEY);
+        }
+
+        let ultimaInteraccion = Date.now();
+        const marcarActividad = () => { ultimaInteraccion = Date.now(); };
+        ["scroll", "touchstart", "click", "keydown"].forEach((ev) => {
+          window.addEventListener(ev, marcarActividad, { passive: true });
+        });
+
         setInterval(() => {
           const el = document.activeElement;
           const escribiendo = el && (el.tagName === 'INPUT' || el.tagName === 'SELECT' || el.tagName === 'TEXTAREA');
-          if (!escribiendo && !document.hidden) {
+          const inactivoHacePoco = (Date.now() - ultimaInteraccion) < 30000;
+          if (!escribiendo && !inactivoHacePoco && !document.hidden && document.hasFocus()) {
+            sessionStorage.setItem(SCROLL_KEY, String(window.scrollY || 0));
             window.location.href = "{{ '/panel-demo' if modo_demo_selector else '/negocio' }}";
           }
-        }, 12000);
+        }, 60000);
       </script>
     </body>
     </html>
