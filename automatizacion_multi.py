@@ -116,6 +116,18 @@ def _set_cookie_segura(resp, nombre: str, valor: str, max_age: int = 86400 * 7):
     )
 
 
+def _borrar_cookie_segura(resp, nombre: str):
+    resp.set_cookie(
+        nombre,
+        "",
+        httponly=True,
+        secure=_es_entorno_seguro(),
+        samesite="Lax",
+        max_age=0,
+        expires=0,
+    )
+
+
 def _ip_cliente() -> str:
     forwarded = (request.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
     return forwarded or (request.remote_addr or "unknown")
@@ -2169,12 +2181,15 @@ def _renderizar_crm_nicho(
             </a>
           </div>
           {% else %}
-          <div class="flex items-center gap-2">
+          <div class="flex flex-wrap items-center gap-2">
             <span class="text-xs text-slate-300 bg-white/10 px-3 py-1.5 rounded-xl border border-white/10">
               Historial protegido · {{ tenant.nombre }}
             </span>
             <a href="/negocio" class="bg-white/10 hover:bg-white/20 text-white text-xs font-semibold px-3 py-1.5 rounded-xl transition">
               ↻ Actualizar
+            </a>
+            <a href="/negocio/logout" class="bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold px-3 py-1.5 rounded-xl transition">
+              Cerrar sesión
             </a>
           </div>
           {% endif %}
@@ -2556,6 +2571,16 @@ def _renderizar_tarjeta_acceso_negocio(error_msg: str = None, modo_registro: boo
             render_template_string(html, error_msg=error_msg, modo_registro=modo_registro, info_msg=info_msg)
         )
     )
+
+
+@multi_bp.route("/negocio/logout", methods=["GET", "POST"])
+def ruta_logout_negocio():
+    resp = _sin_cache(redirect("/negocio"))
+    _borrar_cookie_segura(resp, "nicho_sesion_id")
+    for cookie_nombre in request.cookies:
+        if cookie_nombre.startswith("nicho_auth_"):
+            _borrar_cookie_segura(resp, cookie_nombre)
+    return resp
 
 
 @multi_bp.route("/negocio/cambiar-clave", methods=["POST"])
