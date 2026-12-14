@@ -44,6 +44,13 @@ SERVICIOS_ODONTOLOGIA_BASE = [
     ("Blanqueamiento Dental", 60, 280000),
 ]
 
+SERVICIOS_EDUCACION_BASE = [
+    ("Entrevista de Admisión / Visita Campus", 30, 0),
+    ("Atención Secretaría Académica / Certificados", 15, 0),
+    ("Orientación Psicopedagógica / Bienestar", 45, 0),
+    ("Asesoría Financiera / Matrículas y Becas", 30, 0),
+]
+
 SERVICIOS_SALON_BASE = [
     ("Corte y Peinado", 40, 30000),
     ("Trenzas / Peinado Extendido", 300, 180000),
@@ -167,6 +174,15 @@ def _es_nicho_odontologia(tnombre: str, tnicho: str) -> bool:
         or "dental" in nom_norm
         or "sonris" in nom_norm
         or "ortodonc" in nom_norm
+    )
+
+
+def _es_nicho_educacion(tnombre: str, tnicho: str) -> bool:
+    nicho_norm = _normalizar_nombre(tnicho)
+    nom_norm = _normalizar_nombre(tnombre)
+    return any(
+        k in nicho_norm or k in nom_norm
+        for k in ("educac", "coleg", "universid", "instituto", "academia", "escuela", "jardin")
     )
 
 
@@ -412,6 +428,7 @@ def _sincronizar_servicios_nicho(cur, tid: int, items_esperados: list):
 def _poblar_datos_base_nicho(cur, tid: int, tnombre: str, tnicho: str, forzar_sincronizacion: bool = False):
     es_canino = _es_nicho_canino(tnombre, tnicho)
     es_odonto = _es_nicho_odontologia(tnombre, tnicho)
+    es_educacion = _es_nicho_educacion(tnombre, tnicho)
     es_salon = _es_nicho_salon(tnombre, tnicho)
 
     if es_canino and (tnicho or "").lower() != "canino":
@@ -420,7 +437,10 @@ def _poblar_datos_base_nicho(cur, tid: int, tnombre: str, tnicho: str, forzar_si
     elif not es_canino and es_odonto and (tnicho or "").lower() != "odontologia":
         cur.execute("UPDATE tenants SET tipo_nicho = 'odontologia' WHERE id = %s;", (tid,))
         tnicho = "odontologia"
-    elif not es_canino and not es_odonto and es_salon and (tnicho or "").lower() not in ("salon", "salón"):
+    elif not es_canino and not es_odonto and es_educacion and (tnicho or "").lower() != "educacion":
+        cur.execute("UPDATE tenants SET tipo_nicho = 'educacion' WHERE id = %s;", (tid,))
+        tnicho = "educacion"
+    elif not es_canino and not es_odonto and not es_educacion and es_salon and (tnicho or "").lower() not in ("salon", "salón"):
         cur.execute("UPDATE tenants SET tipo_nicho = 'salon' WHERE id = %s;", (tid,))
         tnicho = "salon"
 
@@ -441,6 +461,14 @@ def _poblar_datos_base_nicho(cur, tid: int, tnombre: str, tnicho: str, forzar_si
                 VALUES (%s, %s, %s, '08:00:00', '19:00:00', 30, '', TRUE);
                 """,
                 (tid, f"Odontología General {tnombre}", "Salud Oral y Estética Dental"),
+            )
+        elif es_educacion:
+            cur.execute(
+                """
+                INSERT INTO profesionales (tenant_id, nombre, especialidad, hora_apertura, hora_cierre, paso_min, dias_descanso, activo)
+                VALUES (%s, %s, %s, '07:30:00', '18:00:00', 30, '', TRUE);
+                """,
+                (tid, f"Atención Institucional {tnombre}", "Admisiones, Secretaría y Bienestar"),
             )
         elif es_salon:
             cur.execute(
@@ -463,6 +491,8 @@ def _poblar_datos_base_nicho(cur, tid: int, tnombre: str, tnicho: str, forzar_si
         items_base = SERVICIOS_CANINOS_BASE
     elif es_odonto:
         items_base = SERVICIOS_ODONTOLOGIA_BASE
+    elif es_educacion:
+        items_base = SERVICIOS_EDUCACION_BASE
     elif es_salon:
         items_base = SERVICIOS_SALON_BASE
     else:
@@ -472,7 +502,7 @@ def _poblar_datos_base_nicho(cur, tid: int, tnombre: str, tnicho: str, forzar_si
     cur.execute(f"SELECT COUNT(*) FROM servicios WHERE {cond_srv};", _params_cuenta(cur, "servicios", tid))
     total_srv = int(cur.fetchone()[0] or 0)
 
-    if total_srv == 0 or forzar_sincronizacion or es_canino or es_odonto:
+    if total_srv == 0 or forzar_sincronizacion or es_canino or es_odonto or es_educacion:
         _sincronizar_servicios_nicho(cur, tid, items_base)
 
 
@@ -696,6 +726,8 @@ def crear_nicho_independiente(
                     nicho_limpio = "canino"
                 elif _es_nicho_odontologia(nombre, nicho_limpio):
                     nicho_limpio = "odontologia"
+                elif _es_nicho_educacion(nombre, nicho_limpio):
+                    nicho_limpio = "educacion"
 
                 cur.execute(
                     """
@@ -1041,7 +1073,6 @@ def _obtener_dias_descanso_nicho(cur, tenant_id: int) -> set[int]:
     rows = cur.fetchall()
     if not rows:
         return set()
-    # Un día es "sin servicio" si todos los profesionales activos descansan ese día
     sets_por_prof = [_parsear_dias_descanso(r[0]) for r in rows]
     if not sets_por_prof:
         return set()
@@ -1299,6 +1330,17 @@ def _menu_principal_texto(tenant: dict) -> str:
             "5. ❌ *Cancelar mi última cita*\n\n"
             "Escribe el *número* de la opción."
         )
+    if _es_nicho_educacion(nombre, nicho):
+        return (
+            f"🎓 *{tenant['nombre']}* — _Atención Institucional y Admisiones_\n"
+            "¿En qué podemos ayudarte hoy?\n\n"
+            "1. 📅 *Agendar cita* (Admisiones, Secretaría, Bienestar o Cartera)\n"
+            "2. 🔍 *Consultar mis citas agendadas*\n"
+            "3. 📝 *Radicar solicitud o certificado (PQRS)*\n"
+            "4. 📋 *Ver estado de mis solicitudes*\n"
+            "5. ❌ *Cancelar mi última cita*\n\n"
+            "Escribe el *número* de la opción."
+        )
     if _es_nicho_salon(nombre, nicho):
         subtitulo = "Salón y estética"
     elif "conjunto" in nicho or "conjunto" in _normalizar_nombre(nombre):
@@ -1336,10 +1378,13 @@ def _generar_respuesta_bot(cur, tenant: dict, telefono: str, texto: str, cmd: st
                 return "Aún no hay servicios configurados para este negocio."
             es_canino = _es_nicho_canino(tenant.get("nombre", ""), tenant.get("tipo_nicho", ""))
             es_odonto = _es_nicho_odontologia(tenant.get("nombre", ""), tenant.get("tipo_nicho", ""))
+            es_edu = _es_nicho_educacion(tenant.get("nombre", ""), tenant.get("tipo_nicho", ""))
             if es_canino:
                 titulo = "🛁 *Servicios y tarifas de referencia (Peluquería canina):*\n"
             elif es_odonto:
                 titulo = "🦷 *Servicios odontológicos disponibles:*\n"
+            elif es_edu:
+                titulo = "🎓 *Trámites y citas institucionales disponibles:*\n"
             else:
                 titulo = "Selecciona una opción:\n"
             lineas = [titulo]
@@ -1348,7 +1393,7 @@ def _generar_respuesta_bot(cur, tenant: dict, telefono: str, texto: str, cmd: st
                 precio_num = float(s.get("precio") or 0)
                 precio_txt = f" — *{_formatear_precio_cop(precio_num)}*" if precio_num > 0 else ""
                 lineas.append(f"{i}. *{s['nombre']}* ({dur_txt}){precio_txt}")
-            lineas.append("\nResponde con el *número* del servicio (o *0* para volver).")
+            lineas.append("\nResponde con el *número* de la opción (o *0* para volver).")
             _guardar_sesion(cur, telefono, tenant_id, "eligiendo_servicio", {})
             return "\n".join(lineas)
 
@@ -1357,6 +1402,8 @@ def _generar_respuesta_bot(cur, tenant: dict, telefono: str, texto: str, cmd: st
 
         if cmd == "3":
             _guardar_sesion(cur, telefono, tenant_id, "esperando_unidad_pqrs", {})
+            if _es_nicho_educacion(tenant.get("nombre", ""), tenant.get("tipo_nicho", "")):
+                return "Indica tu *nombre completo y documento, código estudiantil o curso*:"
             return "Indica tu *nombre completo, identificación o referencia*:"
 
         if cmd == "4":
@@ -2303,13 +2350,14 @@ def _renderizar_tarjeta_acceso_negocio(error_msg: str = None, modo_registro: boo
             <input type="hidden" name="accion_form" value="registrar">
             <div>
               <label class="block text-sm font-medium text-slate-800 mb-1">Usuario / Negocio:</label>
-              <input type="text" name="usuario_negocio" required autofocus placeholder="Ej. Clínica Dental Sonrisas"
+              <input type="text" name="usuario_negocio" required autofocus placeholder="Ej. Colegio San José"
                 class="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm text-slate-900 focus:outline-none focus:border-blue-600">
             </div>
             <div>
               <label class="block text-sm font-medium text-slate-800 mb-1">Tipo de negocio:</label>
               <select name="tipo_nicho"
                 class="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm text-slate-900 bg-white focus:outline-none focus:border-blue-600">
+                <option value="educacion">Colegio / Universidad / Educación</option>
                 <option value="odontologia">Clínica Odontológica / Salud</option>
                 <option value="salon">Salón / Peinados</option>
                 <option value="canino">Estética Canina</option>
@@ -2721,12 +2769,13 @@ def ruta_admin_ventas():
             <input type="hidden" name="accion" value="crear_nicho">
             <div>
               <label class="block text-xs font-semibold text-slate-600 mb-1">Usuario / Negocio</label>
-              <input type="text" name="nombre" required placeholder="Ej. Clínica Dental Sonrisas"
+              <input type="text" name="nombre" required placeholder="Ej. Colegio San José"
                 class="w-full border border-slate-300 rounded-xl px-3 py-2 text-sm">
             </div>
             <div>
               <label class="block text-xs font-semibold text-slate-600 mb-1">Tipo de nicho</label>
               <select name="tipo_nicho" class="w-full border border-slate-300 rounded-xl px-3 py-2 text-sm bg-white">
+                <option value="educacion">Colegio / Universidad / Educación</option>
                 <option value="odontologia">Clínica Odontológica / Salud</option>
                 <option value="salon">Salón / Peinados</option>
                 <option value="canino">Estética Canina</option>
@@ -2741,7 +2790,7 @@ def ruta_admin_ventas():
             </div>
             <div>
               <label class="block text-xs font-semibold text-slate-600 mb-1">Días sin servicio</label>
-              <input type="text" name="dias_descanso" placeholder="Ej. martes o miércoles"
+              <input type="text" name="dias_descanso" placeholder="Ej. martes o domingo"
                 class="w-full border border-slate-300 rounded-xl px-3 py-2 text-sm">
             </div>
             <div>
@@ -2764,7 +2813,7 @@ def ruta_admin_ventas():
         <section class="bg-white rounded-2xl shadow-sm border border-slate-200 overflow-hidden">
           <div class="px-5 py-4 border-b border-slate-100 flex items-center justify-between">
             <h2 class="font-bold text-slate-800">🏢 Nichos registrados ({{ nichos|length }})</h2>
-            <span class="text-xs text-slate-500">Días descanso: <code class="bg-slate-100 px-1.5 py-0.5 rounded">martes</code>, <code class="bg-slate-100 px-1.5 py-0.5 rounded">miércoles</code>, etc.</span>
+            <span class="text-xs text-slate-500">Días descanso: <code class="bg-slate-100 px-1.5 py-0.5 rounded">martes</code>, <code class="bg-slate-100 px-1.5 py-0.5 rounded">miércoles</code>, <code class="bg-slate-100 px-1.5 py-0.5 rounded">domingo</code></span>
           </div>
           <div class="divide-y divide-slate-100">
             {% for n in nichos %}
@@ -2829,7 +2878,7 @@ def ruta_admin_ventas():
                   <input type="hidden" name="accion" value="actualizar_descanso_nicho">
                   <input type="hidden" name="tenant_id" value="{{ n.id }}">
                   <label class="text-xs font-semibold text-slate-600 shrink-0">🚫 Sin servicio:</label>
-                  <input type="text" name="dias_descanso" value="{{ n.dias_descanso_raw }}" placeholder="Ej. martes o miércoles"
+                  <input type="text" name="dias_descanso" value="{{ n.dias_descanso_raw }}" placeholder="Ej. martes o domingo"
                     class="flex-1 bg-white border border-slate-300 rounded-lg px-2.5 py-1.5 text-xs text-slate-900 focus:outline-none focus:border-amber-500">
                   <button type="submit" class="text-xs bg-amber-600 hover:bg-amber-700 text-white px-3 py-1.5 rounded-lg font-semibold transition shrink-0">
                     Guardar
