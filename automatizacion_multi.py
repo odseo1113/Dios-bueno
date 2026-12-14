@@ -1547,14 +1547,17 @@ def _generar_respuesta_bot(cur, tenant: dict, telefono: str, texto: str, cmd: st
             elif es_edu:
                 titulo = "🎓 *Trámites y citas institucionales disponibles:*\n"
             else:
-                titulo = "Selecciona una opción:\n"
+                titulo = "Selecciona una o varias opciones:\n"
             lineas = [titulo]
             for i, s in enumerate(servicios, start=1):
                 dur_txt = _formatear_duracion(s["duracion_min"])
                 precio_num = float(s.get("precio") or 0)
                 precio_txt = f" — *{_formatear_precio_cop(precio_num)}*" if precio_num > 0 else ""
                 lineas.append(f"{i}. *{s['nombre']}* ({dur_txt}){precio_txt}")
-            lineas.append("\nResponde con el *número* de la opción (o *0* para volver).")
+            lineas.append(
+                "\nResponde con el *número* de la opción, o *varios separados por coma* si deseas combinarlos "
+                "(ej. *1, 2*) — o *0* para volver."
+            )
             _guardar_sesion(cur, telefono, tenant_id, "eligiendo_servicio", {})
             return "\n".join(lineas)
 
@@ -1577,9 +1580,32 @@ def _generar_respuesta_bot(cur, tenant: dict, telefono: str, texto: str, cmd: st
 
     if paso == "eligiendo_servicio":
         servicios = _listar_servicios(cur, tenant_id)
-        if not cmd.isdigit() or not (1 <= int(cmd) <= len(servicios)):
-            return "Por favor escribe un *número* válido de la lista (o *0* para volver)."
-        elegido = servicios[int(cmd) - 1]
+        tokens = [t for t in re.split(r"[,;+\s]+|\by\b", cmd) if t]
+        if not tokens or not all(t.isdigit() and 1 <= int(t) <= len(servicios) for t in tokens):
+            return (
+                "Por favor escribe un *número* válido de la lista o *varios separados por coma* "
+                "(ej. *1, 2*), o *0* para volver."
+            )
+
+        indices_unicos = []
+        for t in tokens:
+            idx = int(t)
+            if idx not in indices_unicos:
+                indices_unicos.append(idx)
+
+        seleccionados = [servicios[i - 1] for i in indices_unicos]
+        nombre_combinado = " + ".join(s["nombre"] for s in seleccionados)
+        duracion_combinada = sum(int(s.get("duracion_min") or 30) for s in seleccionados)
+        precio_combinado = sum(float(s.get("precio") or 0) for s in seleccionados)
+
+        elegido = {
+            "id": seleccionados[0]["id"],
+            "ids": [s["id"] for s in seleccionados],
+            "nombre": nombre_combinado,
+            "duracion_min": duracion_combinada,
+            "precio": precio_combinado,
+        }
+
         dias = obtener_calendario_dias(cur, tenant_id, elegido["duracion_min"], dias_adelante=7)
         datos_sig = {"servicio": elegido, "dias": dias}
         _guardar_sesion(cur, telefono, tenant_id, "eligiendo_dia", datos_sig)
