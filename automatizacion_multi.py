@@ -4,11 +4,14 @@ import json
 import os
 import re
 import secrets
+import time as pytime
 import unicodedata
 from datetime import date, datetime, time, timedelta
 import psycopg2
 from flask import Blueprint, make_response, redirect, render_template_string, request
+from twilio.request_validator import RequestValidator
 from twilio.twiml.messaging_response import MessagingResponse
+from werkzeug.security import check_password_hash, generate_password_hash
 
 multi_bp = Blueprint("multi_bp", __name__)
 
@@ -29,6 +32,10 @@ NOMBRES_DIAS_ES = {
 
 UMBRAL_MARGEN_SMS = 1800
 TOPE_MENSUAL_SMS = 2000
+
+MAX_INTENTOS_LOGIN = 5
+VENTANA_BLOQUEO_SEG = 300
+_INTENTOS_FALLIDOS = {}
 
 SERVICIOS_CANINOS_BASE = [
     ("Baño Completo", 45, 60000),
@@ -72,11 +79,104 @@ def get_db_connection():
 
 
 def _secret_firma() -> str:
-    return os.environ.get("SECRET_KEY") or os.environ.get("ADMIN_KEY") or "clave-firma-multi-nicho"
+    secreto = (os.environ.get("SECRET_KEY") or os.environ.get("ADMIN_KEY") or "").strip()
+    if secreto:
+        return secreto
+    if not getattr(_secret_firma, "_efimero", None):
+        _secret_firma._efimero = secrets.token_hex(32)
+    return _secret_firma._efimero
 
 
 def _admin_key_esperada() -> str:
-    return os.environ.get("ADMIN_KEY") or "admin-demo-2026"
+    clave = (os.environ.get("ADMIN_KEY") or "").strip()
+    if clave:
+        return clave
+    if not getattr(_admin_key_esperada, "_efimera", None):
+        _admin_key_esperada._efimera = secrets.token_urlsafe(24)
+    return _admin_key_esperada._efimera
+
+
+def _es_entorno_seguro() -> bool:
+    if request.is_secure:
+        return True
+    proto = (request.headers.get("X-Forwarded-Proto") or "").lower()
+    if proto == "https":
+        return True
+    return (os.environ.get("FLASK_ENV") or "").lower() == "production"
+
+
+def _set_cookie_segura(resp, nombre: str, valor: str, max_age: int = 86400 * 7):
+    resp.set_cookie(
+        nombre,
+        valor,
+        httponly=True,
+        secure=_es_entorno_seguro(),
+        samesite="Lax",
+        max_age=max_age,
+    )
+
+
+def _ip_cliente() -> str:
+    forwarded = (request.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
+    return forwarded or (request.remote_addr or "unknown")
+
+
+def _esta_bloqueado_login(ambito: str, identificador: str) -> tuple[bool, int]:
+    clave = f"{ambito}:{_ip_cliente()}:{_normalizar_nombre(identificador)}"
+    ahora = pytime.time()
+    registro = _INTENTOS_FALLIDOS.get(clave)
+    if not registro:
+        return False, 0
+    bloqueado_hasta = registro.get("bloqueado_hasta", 0)
+    if bloqueado_hasta > ahora:
+        return True, int(bloqueado_hasta - ahora) + 1
+    if bloqueado_hasta and bloqueado_hasta <= ahora:
+        _INTENTOS_FALLIDOS.pop(clave, None)
+    return False, 0
+
+
+def _registrar_intento_fallido(ambito: str, identificador: str):
+    clave = f"{ambito}:{_ip_cliente()}:{_normalizar_nombre(identificador)}"
+    ahora = pytime.time()
+    registro = _INTENTOS_FALLIDOS.get(clave) or {"fallos": 0, "primer_fallo": ahora, "bloqueado_hasta": 0}
+    if ahora - registro.get("primer_fallo", ahora) > VENTANA_BLOQUEO_SEG:
+        registro = {"fallos": 0, "primer_fallo": ahora, "bloqueado_hasta": 0}
+    registro["fallos"] = int(registro.get("fallos", 0)) + 1
+    if registro["fallos"] >= MAX_INTENTOS_LOGIN:
+        registro["bloqueado_hasta"] = ahora + VENTANA_BLOQUEO_SEG
+        registro["fallos"] = 0
+    _INTENTOS_FALLIDOS[clave] = registro
+
+
+def _limpiar_intentos_login(ambito: str, identificador: str):
+    clave = f"{ambito}:{_ip_cliente()}:{_normalizar_nombre(identificador)}"
+    _INTENTOS_FALLIDOS.pop(clave, None)
+
+
+def _es_hash_password(valor: str) -> bool:
+    if not valor:
+        return False
+    return valor.startswith("scrypt:") or valor.startswith("pbkdf2:")
+
+
+def _hashear_password(clave_plana: str) -> str:
+    return generate_password_hash(clave_plana.strip(), method="pbkdf2:sha256:260000")
+
+
+def _verificar_y_migrar_password(tenant_id: int, clave_ingresada: str, clave_almacenada: str) -> bool:
+    limpia = (clave_ingresada or "").strip()
+    guardada = (clave_almacenada or "").strip()
+    if not limpia or not guardada:
+        return False
+    if _es_hash_password(guardada):
+        return check_password_hash(guardada, limpia)
+    if hmac.compare_digest(limpia, guardada):
+        try:
+            actualizar_contrasena_nicho(tenant_id, limpia)
+        except Exception:
+            pass
+        return True
+    return False
 
 
 def _sin_cache(resp):
@@ -112,7 +212,6 @@ def _normalizar_numero_whatsapp(numero: str) -> str:
 
 
 def _parsear_dias_descanso(valor_dias) -> set[int]:
-    """Convierte '1,2' o nombres de días en un conjunto de índices 0..6 (0=Lun .. 6=Dom)."""
     if not valor_dias:
         return set()
     mapa_nombres = {
@@ -198,14 +297,18 @@ def _es_nicho_salon(tnombre: str, tnicho: str) -> bool:
     )
 
 
+def _huella_clave(codigo_acceso: str) -> str:
+    return hashlib.sha256((codigo_acceso or "").encode("utf-8")).hexdigest()[:16]
+
+
 def _firmar_token_nicho(tenant_id: int, codigo_acceso: str) -> str:
-    payload = f"{tenant_id}:{codigo_acceso}"
+    payload = f"{tenant_id}:{_huella_clave(codigo_acceso)}"
     firma = hmac.new(_secret_firma().encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).hexdigest()
     return f"{tenant_id}.{firma}"
 
 
 def _verificar_token_nicho(token: str, tenant_id: int, codigo_acceso: str) -> bool:
-    if not token or "." not in token:
+    if not token or "." not in token or not codigo_acceso:
         return False
     partes = token.split(".", 1)
     try:
@@ -227,6 +330,38 @@ def _esta_autenticado_admin() -> bool:
     token = request.cookies.get("admin_session", "")
     esperado = _firmar_token_admin()
     return bool(token) and hmac.compare_digest(token, esperado)
+
+
+def _obtener_nicho_autenticado_actual() -> dict | None:
+    nicho_sesion_raw = request.cookies.get("nicho_sesion_id", "")
+    if not nicho_sesion_raw.isdigit():
+        return None
+    nicho = obtener_nicho_por_id(int(nicho_sesion_raw))
+    if not nicho:
+        return None
+    if _verificar_token_nicho(
+        request.cookies.get(f"nicho_auth_{nicho['id']}", ""),
+        nicho["id"],
+        nicho["codigo_acceso"],
+    ):
+        return nicho
+    return None
+
+
+def _validar_firma_twilio() -> bool:
+    if (os.environ.get("TWILIO_SKIP_SIGNATURE_CHECK") or "").strip() == "1":
+        return True
+    auth_token = (os.environ.get("TWILIO_AUTH_TOKEN") or "").strip()
+    if not auth_token:
+        return True
+    firma = request.headers.get("X-Twilio-Signature", "")
+    if not firma:
+        return False
+    validator = RequestValidator(auth_token)
+    url_peticion = request.url
+    if request.headers.get("X-Forwarded-Proto") == "https" and url_peticion.startswith("http://"):
+        url_peticion = "https://" + url_peticion[len("http://"):]
+    return validator.validate(url_peticion, request.form.to_dict(), firma)
 
 
 def _cols_tabla(cur, tabla: str) -> set:
@@ -518,7 +653,7 @@ def inicializar_esquema_multi():
                         tipo_nicho VARCHAR(40) NOT NULL DEFAULT 'general',
                         demo_activo BOOLEAN NOT NULL DEFAULT FALSE,
                         slug VARCHAR(80),
-                        codigo_acceso VARCHAR(40),
+                        codigo_acceso VARCHAR(255),
                         numero_whatsapp VARCHAR(40),
                         creado TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                     );
@@ -526,7 +661,8 @@ def inicializar_esquema_multi():
                 cur.execute("ALTER TABLE tenants ADD COLUMN IF NOT EXISTS demo_activo BOOLEAN NOT NULL DEFAULT FALSE;")
                 cur.execute("ALTER TABLE tenants ADD COLUMN IF NOT EXISTS tipo_nicho VARCHAR(40) NOT NULL DEFAULT 'general';")
                 cur.execute("ALTER TABLE tenants ADD COLUMN IF NOT EXISTS slug VARCHAR(80);")
-                cur.execute("ALTER TABLE tenants ADD COLUMN IF NOT EXISTS codigo_acceso VARCHAR(40);")
+                cur.execute("ALTER TABLE tenants ADD COLUMN IF NOT EXISTS codigo_acceso VARCHAR(255);")
+                cur.execute("ALTER TABLE tenants ALTER COLUMN codigo_acceso TYPE VARCHAR(255);")
                 cur.execute("ALTER TABLE tenants ADD COLUMN IF NOT EXISTS numero_whatsapp VARCHAR(40);")
                 cur.execute("""
                     CREATE UNIQUE INDEX IF NOT EXISTS idx_tenants_numero_whatsapp
@@ -655,10 +791,13 @@ def inicializar_esquema_multi():
 
                 cur.execute("SELECT COUNT(*) FROM tenants;")
                 if cur.fetchone()[0] == 0:
-                    cur.execute("""
+                    cur.execute(
+                        """
                         INSERT INTO tenants (nombre, tipo_nicho, demo_activo, slug, codigo_acceso)
-                        VALUES ('Peluquería canina', 'canino', TRUE, 'peluqueria-canina', 'CANINO2026');
-                    """)
+                        VALUES ('Peluquería canina', 'canino', TRUE, 'peluqueria-canina', %s);
+                        """,
+                        (_hashear_password(secrets.token_urlsafe(12)),),
+                    )
 
                 cur.execute("SELECT COUNT(*) FROM tenants WHERE demo_activo = TRUE;")
                 if cur.fetchone()[0] == 0:
@@ -679,7 +818,13 @@ def inicializar_esquema_multi():
                         slugs_usados.add(candidato)
                         slug_final = candidato
 
-                    cod_final = tcod if (tcod and str(tcod).strip()) else f"N{tid}-{secrets.token_hex(2).upper()}"
+                    if not tcod or not str(tcod).strip():
+                        cod_final = _hashear_password(secrets.token_urlsafe(12))
+                    elif not _es_hash_password(str(tcod).strip()):
+                        cod_final = _hashear_password(str(tcod).strip())
+                    else:
+                        cod_final = str(tcod).strip()
+
                     if slug_final != tslug or cod_final != tcod:
                         cur.execute(
                             "UPDATE tenants SET slug = %s, codigo_acceso = %s WHERE id = %s;",
@@ -712,9 +857,10 @@ def crear_nicho_independiente(
                 base_slug = _slugify(nombre, nuevo_id)
                 slug_final = base_slug if base_slug not in slugs_usados else f"{base_slug}-{nuevo_id}"
 
-                codigo_limpio = (codigo_acceso or "").strip()
-                if not codigo_limpio:
-                    codigo_limpio = f"N{nuevo_id}-{secrets.token_hex(2).upper()}"
+                clave_plana = (codigo_acceso or "").strip()
+                if not clave_plana:
+                    clave_plana = secrets.token_urlsafe(10)
+                clave_hash = _hashear_password(clave_plana)
 
                 num_wa_norm = _normalizar_numero_whatsapp(numero_whatsapp) or None
 
@@ -734,7 +880,7 @@ def crear_nicho_independiente(
                     INSERT INTO tenants (id, nombre, tipo_nicho, demo_activo, slug, codigo_acceso, numero_whatsapp)
                     VALUES (%s, %s, %s, %s, %s, %s, %s);
                     """,
-                    (nuevo_id, nombre.strip(), nicho_limpio, bool(marcar_demo), slug_final, codigo_limpio, num_wa_norm),
+                    (nuevo_id, nombre.strip(), nicho_limpio, bool(marcar_demo), slug_final, clave_hash, num_wa_norm),
                 )
                 _sync_secuencia_tenants(cur)
                 _poblar_datos_base_nicho(cur, nuevo_id, nombre.strip(), nicho_limpio, forzar_sincronizacion=True)
@@ -751,7 +897,8 @@ def crear_nicho_independiente(
                     "id": nuevo_id,
                     "nombre": nombre.strip(),
                     "slug": slug_final,
-                    "codigo_acceso": codigo_limpio,
+                    "codigo_acceso": clave_hash,
+                    "clave_generada": clave_plana if not (codigo_acceso or "").strip() else "",
                     "numero_whatsapp": num_wa_norm or "",
                 }
     finally:
@@ -863,13 +1010,14 @@ def actualizar_contrasena_nicho(tenant_id: int, nueva_clave: str) -> bool:
     clave_limpia = (nueva_clave or "").strip()
     if len(clave_limpia) < 4:
         return False
+    clave_hash = _hashear_password(clave_limpia)
     conn = get_db_connection()
     try:
         with conn:
             with conn.cursor() as cur:
                 cur.execute(
                     "UPDATE tenants SET codigo_acceso = %s WHERE id = %s;",
-                    (clave_limpia, int(tenant_id)),
+                    (clave_hash, int(tenant_id)),
                 )
                 return cur.rowcount > 0
     finally:
@@ -889,8 +1037,9 @@ def buscar_nicho_por_nombre_y_clave(nombre_ingresado: str, clave_ingresada: str)
             for tid, tnombre, tnicho, tslug, tcod, tdemo, twa in cur.fetchall():
                 if _normalizar_nombre(tnombre) == objetivo_norm:
                     clave_bd = (tcod or "").strip()
-                    if clave_bd and hmac.compare_digest(clave_limpia, clave_bd):
-                        return {
+                    if _verificar_y_migrar_password(tid, clave_limpia, clave_bd):
+                        nicho_refrescado = obtener_nicho_por_id(tid)
+                        return nicho_refrescado or {
                             "id": tid,
                             "nombre": tnombre,
                             "tipo_nicho": (tnicho or "general").lower(),
@@ -2412,17 +2561,12 @@ def _renderizar_tarjeta_acceso_negocio(error_msg: str = None, modo_registro: boo
 @multi_bp.route("/negocio/cambiar-clave", methods=["POST"])
 def ruta_cambiar_clave_negocio():
     inicializar_esquema_multi()
+    nicho_actual = _obtener_nicho_autenticado_actual()
+    if not nicho_actual:
+        return redirect("/negocio")
+
     tenant_id_raw = (request.form.get("tenant_id") or "").strip()
-    if not tenant_id_raw.isdigit():
-        return redirect("/negocio")
-
-    tenant_id = int(tenant_id_raw)
-    nicho = obtener_nicho_por_id(tenant_id)
-    if not nicho:
-        return redirect("/negocio")
-
-    cookie_name = f"nicho_auth_{nicho['id']}"
-    if not _verificar_token_nicho(request.cookies.get(cookie_name, ""), nicho["id"], nicho["codigo_acceso"]):
+    if tenant_id_raw and tenant_id_raw.isdigit() and int(tenant_id_raw) != int(nicho_actual["id"]):
         return redirect("/negocio")
 
     clave_actual = (request.form.get("clave_actual") or "").strip()
@@ -2432,24 +2576,24 @@ def ruta_cambiar_clave_negocio():
     msg_ok = None
     msg_err = None
 
-    if not hmac.compare_digest(clave_actual, nicho["codigo_acceso"]):
+    if not _verificar_y_migrar_password(nicho_actual["id"], clave_actual, nicho_actual["codigo_acceso"]):
         msg_err = "La contraseña actual no coincide."
     elif len(clave_nueva) < 4:
         msg_err = "La nueva contraseña debe tener al menos 4 caracteres."
     elif clave_nueva != clave_confirmar:
         msg_err = "La nueva contraseña y su confirmación no coinciden."
     else:
-        if actualizar_contrasena_nicho(nicho["id"], clave_nueva):
-            nicho["codigo_acceso"] = clave_nueva
+        if actualizar_contrasena_nicho(nicho_actual["id"], clave_nueva):
+            nicho_actual = obtener_nicho_por_id(nicho_actual["id"]) or nicho_actual
             msg_ok = "Contraseña actualizada correctamente. Todos tus datos siguen intactos."
         else:
             msg_err = "No se pudo actualizar la contraseña."
 
-    datos = obtener_datos_panel(nicho["id"])
-    bi = obtener_analitica_bi(nicho["id"])
-    pqrs_lista = obtener_pqrs_panel(nicho["id"])
+    datos = obtener_datos_panel(nicho_actual["id"])
+    bi = obtener_analitica_bi(nicho_actual["id"])
+    pqrs_lista = obtener_pqrs_panel(nicho_actual["id"])
     resp = _renderizar_crm_nicho(
-        nicho,
+        nicho_actual,
         datos,
         bi,
         pqrs_lista,
@@ -2458,8 +2602,12 @@ def ruta_cambiar_clave_negocio():
         msg_clave_err=msg_err,
     )
     if msg_ok:
-        resp.set_cookie("nicho_sesion_id", str(nicho["id"]), httponly=True, samesite="Lax", max_age=86400 * 7)
-        resp.set_cookie(cookie_name, _firmar_token_nicho(nicho["id"], clave_nueva), httponly=True, samesite="Lax", max_age=86400 * 7)
+        _set_cookie_segura(resp, "nicho_sesion_id", str(nicho_actual["id"]))
+        _set_cookie_segura(
+            resp,
+            f"nicho_auth_{nicho_actual['id']}",
+            _firmar_token_nicho(nicho_actual["id"], nicho_actual["codigo_acceso"]),
+        )
     return resp
 
 
@@ -2475,47 +2623,49 @@ def ruta_acceso_por_nombre_y_clave():
         usuario_negocio = (request.form.get("usuario_negocio") or "").strip()
         contrasena = (request.form.get("contrasena") or "").strip()
 
-        if accion_form == "registrar":
+        bloqueado, seg_restantes = _esta_bloqueado_login("negocio", usuario_negocio)
+        if bloqueado:
+            error_msg = f"Demasiados intentos fallidos. Espera {seg_restantes} segundos para intentar de nuevo."
+        elif accion_form == "registrar":
             modo_registro = True
             tipo_nicho = (request.form.get("tipo_nicho") or "general").strip()
             if not usuario_negocio or not contrasena:
                 error_msg = "Completa el nombre del negocio y una contraseña."
+            elif len(contrasena) < 4:
+                error_msg = "La contraseña debe tener al menos 4 caracteres."
             elif existe_nicho_por_nombre(usuario_negocio):
                 error_msg = "Ya existe un negocio registrado con ese nombre."
             else:
                 creado = crear_nicho_independiente(usuario_negocio, tipo_nicho, contrasena, marcar_demo=False)
                 nicho = obtener_nicho_por_id(creado["id"])
+                _limpiar_intentos_login("negocio", usuario_negocio)
                 datos = obtener_datos_panel(nicho["id"])
                 bi = obtener_analitica_bi(nicho["id"])
                 pqrs_lista = obtener_pqrs_panel(nicho["id"])
                 resp = _renderizar_crm_nicho(nicho, datos, bi, pqrs_lista, modo_demo_selector=False)
-                resp.set_cookie("nicho_sesion_id", str(nicho["id"]), httponly=True, samesite="Lax", max_age=86400 * 7)
-                resp.set_cookie(f"nicho_auth_{nicho['id']}", _firmar_token_nicho(nicho["id"], nicho["codigo_acceso"]), httponly=True, samesite="Lax", max_age=86400 * 7)
+                _set_cookie_segura(resp, "nicho_sesion_id", str(nicho["id"]))
+                _set_cookie_segura(resp, f"nicho_auth_{nicho['id']}", _firmar_token_nicho(nicho["id"], nicho["codigo_acceso"]))
                 return resp
         else:
             nicho = buscar_nicho_por_nombre_y_clave(usuario_negocio, contrasena)
             if nicho:
+                _limpiar_intentos_login("negocio", usuario_negocio)
                 datos = obtener_datos_panel(nicho["id"])
                 bi = obtener_analitica_bi(nicho["id"])
                 pqrs_lista = obtener_pqrs_panel(nicho["id"])
                 resp = _renderizar_crm_nicho(nicho, datos, bi, pqrs_lista, modo_demo_selector=False)
-                resp.set_cookie("nicho_sesion_id", str(nicho["id"]), httponly=True, samesite="Lax", max_age=86400 * 7)
-                resp.set_cookie(f"nicho_auth_{nicho['id']}", _firmar_token_nicho(nicho["id"], nicho["codigo_acceso"]), httponly=True, samesite="Lax", max_age=86400 * 7)
+                _set_cookie_segura(resp, "nicho_sesion_id", str(nicho["id"]))
+                _set_cookie_segura(resp, f"nicho_auth_{nicho['id']}", _firmar_token_nicho(nicho["id"], nicho["codigo_acceso"]))
                 return resp
+            _registrar_intento_fallido("negocio", usuario_negocio)
             error_msg = "Usuario / Negocio o contraseña incorrectos."
 
-    nicho_sesion_raw = request.cookies.get("nicho_sesion_id", "")
-    if not modo_registro and nicho_sesion_raw.isdigit():
-        nicho_actual = obtener_nicho_por_id(int(nicho_sesion_raw))
-        if nicho_actual and _verificar_token_nicho(
-            request.cookies.get(f"nicho_auth_{nicho_actual['id']}", ""),
-            nicho_actual["id"],
-            nicho_actual["codigo_acceso"],
-        ):
-            datos = obtener_datos_panel(nicho_actual["id"])
-            bi = obtener_analitica_bi(nicho_actual["id"])
-            pqrs_lista = obtener_pqrs_panel(nicho_actual["id"])
-            return _renderizar_crm_nicho(nicho_actual, datos, bi, pqrs_lista, modo_demo_selector=False)
+    nicho_actual = _obtener_nicho_autenticado_actual() if not modo_registro else None
+    if nicho_actual:
+        datos = obtener_datos_panel(nicho_actual["id"])
+        bi = obtener_analitica_bi(nicho_actual["id"])
+        pqrs_lista = obtener_pqrs_panel(nicho_actual["id"])
+        return _renderizar_crm_nicho(nicho_actual, datos, bi, pqrs_lista, modo_demo_selector=False)
 
     return _renderizar_tarjeta_acceso_negocio(error_msg=error_msg, modo_registro=modo_registro, info_msg=info_msg)
 
@@ -2531,16 +2681,23 @@ def ruta_negocio_independiente(slug: str):
     error_msg = None
 
     if request.method == "POST":
-        codigo_ingresado = (request.form.get("codigo_acceso") or request.form.get("contrasena") or "").strip()
-        if codigo_ingresado and hmac.compare_digest(codigo_ingresado, nicho["codigo_acceso"]):
-            datos = obtener_datos_panel(nicho["id"])
-            bi = obtener_analitica_bi(nicho["id"])
-            pqrs_lista = obtener_pqrs_panel(nicho["id"])
-            resp = _renderizar_crm_nicho(nicho, datos, bi, pqrs_lista, modo_demo_selector=False)
-            resp.set_cookie("nicho_sesion_id", str(nicho["id"]), httponly=True, samesite="Lax", max_age=86400 * 7)
-            resp.set_cookie(cookie_name, _firmar_token_nicho(nicho["id"], nicho["codigo_acceso"]), httponly=True, samesite="Lax", max_age=86400 * 7)
-            return resp
-        error_msg = "Contraseña incorrecta para este negocio."
+        bloqueado, seg_restantes = _esta_bloqueado_login("slug", nicho["slug"] or str(nicho["id"]))
+        if bloqueado:
+            error_msg = f"Demasiados intentos fallidos. Espera {seg_restantes} segundos."
+        else:
+            codigo_ingresado = (request.form.get("codigo_acceso") or request.form.get("contrasena") or "").strip()
+            if _verificar_y_migrar_password(nicho["id"], codigo_ingresado, nicho["codigo_acceso"]):
+                nicho = obtener_nicho_por_id(nicho["id"]) or nicho
+                _limpiar_intentos_login("slug", nicho["slug"] or str(nicho["id"]))
+                datos = obtener_datos_panel(nicho["id"])
+                bi = obtener_analitica_bi(nicho["id"])
+                pqrs_lista = obtener_pqrs_panel(nicho["id"])
+                resp = _renderizar_crm_nicho(nicho, datos, bi, pqrs_lista, modo_demo_selector=False)
+                _set_cookie_segura(resp, "nicho_sesion_id", str(nicho["id"]))
+                _set_cookie_segura(resp, cookie_name, _firmar_token_nicho(nicho["id"], nicho["codigo_acceso"]))
+                return resp
+            _registrar_intento_fallido("slug", nicho["slug"] or str(nicho["id"]))
+            error_msg = "Contraseña incorrecta para este negocio."
 
     token_actual = request.cookies.get(cookie_name, "")
     if _verificar_token_nicho(token_actual, nicho["id"], nicho["codigo_acceso"]):
@@ -2592,12 +2749,18 @@ def ruta_admin_ventas():
     msg_admin_err = None
 
     if request.method == "POST" and request.form.get("accion_auth") == "login":
-        clave = (request.form.get("clave_admin") or "").strip()
-        if hmac.compare_digest(clave, _admin_key_esperada()):
-            resp = redirect("/admin")
-            resp.set_cookie("admin_session", _firmar_token_admin(), httponly=True, samesite="Lax", max_age=86400 * 7)
-            return resp
-        error_login = "Clave de administración incorrecta."
+        bloqueado, seg_restantes = _esta_bloqueado_login("admin", "global")
+        if bloqueado:
+            error_login = f"Demasiados intentos fallidos. Espera {seg_restantes} segundos."
+        else:
+            clave = (request.form.get("clave_admin") or "").strip()
+            if hmac.compare_digest(clave, _admin_key_esperada()):
+                _limpiar_intentos_login("admin", "global")
+                resp = redirect("/admin")
+                _set_cookie_segura(resp, "admin_session", _firmar_token_admin())
+                return resp
+            _registrar_intento_fallido("admin", "global")
+            error_login = "Clave de administración incorrecta."
 
     if not _esta_autenticado_admin():
         admin_login_html = """
@@ -2647,6 +2810,8 @@ def ruta_admin_ventas():
             marcar_demo = request.form.get("marcar_demo") == "1"
             if not nombre_nuevo:
                 msg_admin_err = "Debes escribir el nombre del negocio."
+            elif codigo_nuevo and len(codigo_nuevo) < 4:
+                msg_admin_err = "Si defines una contraseña, debe tener al menos 4 caracteres."
             elif existe_nicho_por_nombre(nombre_nuevo):
                 msg_admin_err = "Ya existe un negocio con ese nombre."
             else:
@@ -2659,7 +2824,13 @@ def ruta_admin_ventas():
                         numero_whatsapp=numero_wa_nuevo,
                         dias_descanso=dias_desc_nuevo,
                     )
-                    msg_admin_ok = f"Negocio '{creado['nombre']}' (#{creado['id']}) creado correctamente."
+                    if creado.get("clave_generada"):
+                        msg_admin_ok = (
+                            f"Negocio '{creado['nombre']}' (#{creado['id']}) creado. "
+                            f"Contraseña inicial generada (cópiala ahora): {creado['clave_generada']}"
+                        )
+                    else:
+                        msg_admin_ok = f"Negocio '{creado['nombre']}' (#{creado['id']}) creado correctamente."
                 except psycopg2.IntegrityError:
                     msg_admin_err = "Ese número de WhatsApp ya está asignado a otro negocio."
         elif accion == "activar_demo":
@@ -2719,7 +2890,7 @@ def ruta_admin_ventas():
                     "tipo_nicho": r[2],
                     "demo_activo": bool(r[3]),
                     "slug": r[4],
-                    "codigo_acceso": r[5],
+                    "tiene_clave": bool(r[5]),
                     "numero_whatsapp": r[6] or "",
                     "dias_descanso_txt": _formatear_dias_descanso(dias_n),
                     "dias_descanso_raw": ",".join(str(d) for d in sorted(dias_n)),
@@ -2795,7 +2966,7 @@ def ruta_admin_ventas():
             </div>
             <div>
               <label class="block text-xs font-semibold text-slate-600 mb-1">Contraseña</label>
-              <input type="text" name="codigo_acceso" placeholder="Auto si vacío"
+              <input type="password" name="codigo_acceso" placeholder="Auto si vacío"
                 class="w-full border border-slate-300 rounded-xl px-3 py-2 text-sm">
             </div>
             <div class="flex items-center gap-3">
@@ -2837,7 +3008,7 @@ def ruta_admin_ventas():
                   </div>
                   <p class="text-xs text-slate-600">
                     Usuario / Negocio: <span class="font-semibold text-slate-800">{{ n.nombre }}</span>
-                    · Contraseña actual: <span class="font-mono bg-slate-100 px-2 py-0.5 rounded text-slate-800">{{ n.codigo_acceso }}</span>
+                    · Clave: <span class="font-mono bg-slate-100 px-2 py-0.5 rounded text-slate-800">{{ "Protegida (hash)" if n.tiene_clave else "Sin clave" }}</span>
                     · Mes {{ n.uso_sms.periodo_mes }} ({{ n.uso_sms.total }}/2.000 msg)
                   </p>
                 </div>
@@ -2889,7 +3060,7 @@ def ruta_admin_ventas():
                   <input type="hidden" name="accion" value="cambiar_clave_nicho">
                   <input type="hidden" name="tenant_id" value="{{ n.id }}">
                   <label class="text-xs font-semibold text-slate-600 shrink-0">🔑 Clave:</label>
-                  <input type="text" name="nueva_clave" minlength="4" required placeholder="Nueva contraseña"
+                  <input type="password" name="nueva_clave" minlength="4" required placeholder="Nueva contraseña"
                     class="flex-1 bg-white border border-slate-300 rounded-lg px-2.5 py-1.5 text-xs text-slate-900 focus:outline-none focus:border-indigo-500">
                   <button type="submit" class="text-xs bg-slate-900 hover:bg-indigo-600 text-white px-3 py-1.5 rounded-lg font-semibold transition shrink-0">
                     Cambiar
@@ -2918,21 +3089,38 @@ def ruta_admin_ventas():
 
 @multi_bp.route("/admin/cambiar-demo", methods=["POST"])
 def ruta_cambiar_demo():
-    tenant_id_elegido = request.form.get("tenant_id")
-    if tenant_id_elegido:
+    if not _esta_autenticado_admin():
+        return redirect("/admin")
+    tenant_id_elegido = (request.form.get("tenant_id") or "").strip()
+    if tenant_id_elegido.isdigit():
         cambiar_tenant_demo(int(tenant_id_elegido))
     return redirect("/panel-demo")
 
 
 @multi_bp.route("/admin/cita-accion", methods=["POST"])
 def ruta_cita_accion():
-    tenant_id = int(request.form.get("tenant_id", 0))
-    cita_id = int(request.form.get("cita_id", 0))
-    accion = request.form.get("accion", "")
+    tenant_id_raw = (request.form.get("tenant_id") or "").strip()
+    cita_id_raw = (request.form.get("cita_id") or "").strip()
+    accion = (request.form.get("accion") or "").strip()
     origen = (request.form.get("origen") or "").strip()
-    if tenant_id and accion:
+
+    if not tenant_id_raw.isdigit() or not cita_id_raw.isdigit():
+        return redirect("/negocio")
+
+    tenant_id = int(tenant_id_raw)
+    cita_id = int(cita_id_raw)
+
+    es_admin = _esta_autenticado_admin()
+    nicho_actual = _obtener_nicho_autenticado_actual()
+    es_dueno_nicho = bool(nicho_actual and int(nicho_actual["id"]) == tenant_id)
+
+    if not es_admin and not es_dueno_nicho:
+        return redirect("/negocio")
+
+    if accion in ("pagar", "cancelar", "limpiar_alertas"):
         actualizar_estado_cita_crm(tenant_id, cita_id, accion)
-    if origen == "negocio":
+
+    if origen == "negocio" or (es_dueno_nicho and not es_admin):
         return redirect("/negocio")
     return redirect("/panel-demo")
 
@@ -2956,6 +3144,8 @@ def ruta_panel_demo():
 @multi_bp.route("/whatsapp/demo", methods=["POST"])
 @multi_bp.route("/whatsapp/webhook", methods=["POST"])
 def ruta_whatsapp_webhook():
+    if not _validar_firma_twilio():
+        return "Firma de webhook no válida", 403
     telefono_cliente = request.form.get("From", "")
     numero_negocio = request.form.get("To", "")
     cuerpo = request.form.get("Body", "")
