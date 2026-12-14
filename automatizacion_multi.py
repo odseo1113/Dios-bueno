@@ -17,6 +17,15 @@ MESES_ES = {
     7: "jul", 8: "ago", 9: "sep", 10: "oct", 11: "nov", 12: "dic",
 }
 DIAS_ES = ["Lun", "Mar", "Mié", "Jue", "Vie", "Sáb", "Dom"]
+NOMBRES_DIAS_ES = {
+    0: "lunes",
+    1: "martes",
+    2: "miércoles",
+    3: "jueves",
+    4: "viernes",
+    5: "sábado",
+    6: "domingo",
+}
 
 UMBRAL_MARGEN_SMS = 1800
 TOPE_MENSUAL_SMS = 2000
@@ -26,6 +35,13 @@ SERVICIOS_CANINOS_BASE = [
     ("Corte y Estética Canina", 60, 75000),
     ("Baño Medicado / Antipulgas", 50, 65000),
     ("Profilaxis / Cuidado Especial", 40, 50000),
+]
+
+SERVICIOS_ODONTOLOGIA_BASE = [
+    ("Valoración Odontológica", 30, 50000),
+    ("Limpieza / Profilaxis Dental", 45, 90000),
+    ("Control de Ortodoncia", 25, 70000),
+    ("Blanqueamiento Dental", 60, 280000),
 ]
 
 SERVICIOS_SALON_BASE = [
@@ -71,6 +87,57 @@ def _normalizar_nombre(texto: str) -> str:
     return s
 
 
+def _normalizar_numero_whatsapp(numero: str) -> str:
+    s = (numero or "").strip().lower()
+    if not s:
+        return ""
+    s = re.sub(r"\s+", "", s)
+    if s.startswith("whatsapp:"):
+        cuerpo = s.split(":", 1)[1]
+    else:
+        cuerpo = s
+    cuerpo = re.sub(r"[^0-9+]", "", cuerpo)
+    if not cuerpo:
+        return ""
+    if not cuerpo.startswith("+"):
+        cuerpo = f"+{cuerpo}"
+    return f"whatsapp:{cuerpo}"
+
+
+def _parsear_dias_descanso(valor_dias) -> set[int]:
+    """Convierte '1,2' o nombres de días en un conjunto de índices 0..6 (0=Lun .. 6=Dom)."""
+    if not valor_dias:
+        return set()
+    mapa_nombres = {
+        "lun": 0, "lunes": 0, "mon": 0, "monday": 0,
+        "mar": 1, "martes": 1, "tue": 1, "tuesday": 1,
+        "mie": 2, "miercoles": 2, "miércoles": 2, "wed": 2, "wednesday": 2,
+        "jue": 3, "jueves": 3, "thu": 3, "thursday": 3,
+        "vie": 4, "viernes": 4, "fri": 4, "friday": 4,
+        "sab": 5, "sabado": 5, "sábado": 5, "sat": 5, "saturday": 5,
+        "dom": 6, "domingo": 6, "sun": 6, "sunday": 6,
+    }
+    resultado = set()
+    partes = re.split(r"[,;\s]+", _normalizar_nombre(str(valor_dias)))
+    for p in partes:
+        p = p.strip()
+        if not p:
+            continue
+        if p.isdigit():
+            idx = int(p)
+            if 0 <= idx <= 6:
+                resultado.add(idx)
+        elif p in mapa_nombres:
+            resultado.add(mapa_nombres[p])
+    return resultado
+
+
+def _formatear_dias_descanso(dias_set: set[int]) -> str:
+    if not dias_set:
+        return "Ninguno"
+    return ", ".join(NOMBRES_DIAS_ES[d] for d in sorted(dias_set))
+
+
 def _slugify(texto: str, fallback_id: int = 1) -> str:
     base = re.sub(r"[^a-z0-9]+", "-", _normalizar_nombre(texto)).strip("-")
     if not base:
@@ -87,6 +154,19 @@ def _es_nicho_canino(tnombre: str, tnicho: str) -> bool:
         or "dog" in nom_norm
         or "mascota" in nicho_norm
         or "veterinar" in nicho_norm
+    )
+
+
+def _es_nicho_odontologia(tnombre: str, tnicho: str) -> bool:
+    nicho_norm = _normalizar_nombre(tnicho)
+    nom_norm = _normalizar_nombre(tnombre)
+    return (
+        "odont" in nicho_norm
+        or "dental" in nicho_norm
+        or "odont" in nom_norm
+        or "dental" in nom_norm
+        or "sonris" in nom_norm
+        or "ortodonc" in nom_norm
     )
 
 
@@ -331,12 +411,16 @@ def _sincronizar_servicios_nicho(cur, tid: int, items_esperados: list):
 
 def _poblar_datos_base_nicho(cur, tid: int, tnombre: str, tnicho: str, forzar_sincronizacion: bool = False):
     es_canino = _es_nicho_canino(tnombre, tnicho)
+    es_odonto = _es_nicho_odontologia(tnombre, tnicho)
     es_salon = _es_nicho_salon(tnombre, tnicho)
 
     if es_canino and (tnicho or "").lower() != "canino":
         cur.execute("UPDATE tenants SET tipo_nicho = 'canino' WHERE id = %s;", (tid,))
         tnicho = "canino"
-    elif not es_canino and es_salon and (tnicho or "").lower() not in ("salon", "salón"):
+    elif not es_canino and es_odonto and (tnicho or "").lower() != "odontologia":
+        cur.execute("UPDATE tenants SET tipo_nicho = 'odontologia' WHERE id = %s;", (tid,))
+        tnicho = "odontologia"
+    elif not es_canino and not es_odonto and es_salon and (tnicho or "").lower() not in ("salon", "salón"):
         cur.execute("UPDATE tenants SET tipo_nicho = 'salon' WHERE id = %s;", (tid,))
         tnicho = "salon"
 
@@ -345,30 +429,40 @@ def _poblar_datos_base_nicho(cur, tid: int, tnombre: str, tnicho: str, forzar_si
         if es_canino:
             cur.execute(
                 """
-                INSERT INTO profesionales (tenant_id, nombre, especialidad, hora_apertura, hora_cierre, paso_min, activo)
-                VALUES (%s, %s, %s, '08:00:00', '20:00:00', 30, TRUE);
+                INSERT INTO profesionales (tenant_id, nombre, especialidad, hora_apertura, hora_cierre, paso_min, dias_descanso, activo)
+                VALUES (%s, %s, %s, '08:00:00', '20:00:00', 30, '', TRUE);
                 """,
                 (tid, f"Groomer / Estilista {tnombre}", "Estética y Cuidado Canino"),
+            )
+        elif es_odonto:
+            cur.execute(
+                """
+                INSERT INTO profesionales (tenant_id, nombre, especialidad, hora_apertura, hora_cierre, paso_min, dias_descanso, activo)
+                VALUES (%s, %s, %s, '08:00:00', '19:00:00', 30, '', TRUE);
+                """,
+                (tid, f"Odontología General {tnombre}", "Salud Oral y Estética Dental"),
             )
         elif es_salon:
             cur.execute(
                 """
-                INSERT INTO profesionales (tenant_id, nombre, especialidad, hora_apertura, hora_cierre, paso_min, activo)
-                VALUES (%s, %s, %s, '08:00:00', '21:00:00', 30, TRUE);
+                INSERT INTO profesionales (tenant_id, nombre, especialidad, hora_apertura, hora_cierre, paso_min, dias_descanso, activo)
+                VALUES (%s, %s, %s, '08:00:00', '21:00:00', 30, '', TRUE);
                 """,
                 (tid, f"Estilista / Especialista {tnombre}", "Peluquería y Estética"),
             )
         else:
             cur.execute(
                 """
-                INSERT INTO profesionales (tenant_id, nombre, especialidad, hora_apertura, hora_cierre, paso_min, activo)
-                VALUES (%s, %s, %s, '08:00:00', '19:00:00', 30, TRUE);
+                INSERT INTO profesionales (tenant_id, nombre, especialidad, hora_apertura, hora_cierre, paso_min, dias_descanso, activo)
+                VALUES (%s, %s, %s, '08:00:00', '19:00:00', 30, '', TRUE);
                 """,
                 (tid, f"Atención {tnombre}", "General"),
             )
 
     if es_canino:
         items_base = SERVICIOS_CANINOS_BASE
+    elif es_odonto:
+        items_base = SERVICIOS_ODONTOLOGIA_BASE
     elif es_salon:
         items_base = SERVICIOS_SALON_BASE
     else:
@@ -378,7 +472,7 @@ def _poblar_datos_base_nicho(cur, tid: int, tnombre: str, tnicho: str, forzar_si
     cur.execute(f"SELECT COUNT(*) FROM servicios WHERE {cond_srv};", _params_cuenta(cur, "servicios", tid))
     total_srv = int(cur.fetchone()[0] or 0)
 
-    if total_srv == 0 or forzar_sincronizacion or es_canino:
+    if total_srv == 0 or forzar_sincronizacion or es_canino or es_odonto:
         _sincronizar_servicios_nicho(cur, tid, items_base)
 
 
@@ -395,6 +489,7 @@ def inicializar_esquema_multi():
                         demo_activo BOOLEAN NOT NULL DEFAULT FALSE,
                         slug VARCHAR(80),
                         codigo_acceso VARCHAR(40),
+                        numero_whatsapp VARCHAR(40),
                         creado TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                     );
                 """)
@@ -402,6 +497,12 @@ def inicializar_esquema_multi():
                 cur.execute("ALTER TABLE tenants ADD COLUMN IF NOT EXISTS tipo_nicho VARCHAR(40) NOT NULL DEFAULT 'general';")
                 cur.execute("ALTER TABLE tenants ADD COLUMN IF NOT EXISTS slug VARCHAR(80);")
                 cur.execute("ALTER TABLE tenants ADD COLUMN IF NOT EXISTS codigo_acceso VARCHAR(40);")
+                cur.execute("ALTER TABLE tenants ADD COLUMN IF NOT EXISTS numero_whatsapp VARCHAR(40);")
+                cur.execute("""
+                    CREATE UNIQUE INDEX IF NOT EXISTS idx_tenants_numero_whatsapp
+                    ON tenants (numero_whatsapp)
+                    WHERE numero_whatsapp IS NOT NULL AND TRIM(numero_whatsapp) != '';
+                """)
 
                 cur.execute("""
                     CREATE TABLE IF NOT EXISTS uso_mensajes_whatsapp (
@@ -431,12 +532,14 @@ def inicializar_esquema_multi():
                         hora_apertura TIME NOT NULL DEFAULT '08:00:00',
                         hora_cierre TIME NOT NULL DEFAULT '19:00:00',
                         paso_min INTEGER NOT NULL DEFAULT 30,
+                        dias_descanso VARCHAR(60) NOT NULL DEFAULT '',
                         activo BOOLEAN NOT NULL DEFAULT TRUE
                     );
                 """)
                 cur.execute("ALTER TABLE profesionales ADD COLUMN IF NOT EXISTS hora_apertura TIME NOT NULL DEFAULT '08:00:00';")
                 cur.execute("ALTER TABLE profesionales ADD COLUMN IF NOT EXISTS hora_cierre TIME NOT NULL DEFAULT '19:00:00';")
                 cur.execute("ALTER TABLE profesionales ADD COLUMN IF NOT EXISTS paso_min INTEGER NOT NULL DEFAULT 30;")
+                cur.execute("ALTER TABLE profesionales ADD COLUMN IF NOT EXISTS dias_descanso VARCHAR(60) NOT NULL DEFAULT '';")
 
                 for ddl in [
                     "ALTER TABLE citas ADD COLUMN IF NOT EXISTS tenant_id INTEGER;",
@@ -558,7 +661,14 @@ def inicializar_esquema_multi():
         conn.close()
 
 
-def crear_nicho_independiente(nombre: str, tipo_nicho: str = "general", codigo_acceso: str = "", marcar_demo: bool = False):
+def crear_nicho_independiente(
+    nombre: str,
+    tipo_nicho: str = "general",
+    codigo_acceso: str = "",
+    marcar_demo: bool = False,
+    numero_whatsapp: str = "",
+    dias_descanso: str = "",
+):
     conn = get_db_connection()
     try:
         with conn:
@@ -576,23 +686,109 @@ def crear_nicho_independiente(nombre: str, tipo_nicho: str = "general", codigo_a
                 if not codigo_limpio:
                     codigo_limpio = f"N{nuevo_id}-{secrets.token_hex(2).upper()}"
 
+                num_wa_norm = _normalizar_numero_whatsapp(numero_whatsapp) or None
+
                 if marcar_demo:
                     cur.execute("UPDATE tenants SET demo_activo = FALSE;")
 
                 nicho_limpio = (tipo_nicho or "general").strip().lower()
                 if _es_nicho_canino(nombre, nicho_limpio):
                     nicho_limpio = "canino"
+                elif _es_nicho_odontologia(nombre, nicho_limpio):
+                    nicho_limpio = "odontologia"
 
                 cur.execute(
                     """
-                    INSERT INTO tenants (id, nombre, tipo_nicho, demo_activo, slug, codigo_acceso)
-                    VALUES (%s, %s, %s, %s, %s, %s);
+                    INSERT INTO tenants (id, nombre, tipo_nicho, demo_activo, slug, codigo_acceso, numero_whatsapp)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s);
                     """,
-                    (nuevo_id, nombre.strip(), nicho_limpio, bool(marcar_demo), slug_final, codigo_limpio),
+                    (nuevo_id, nombre.strip(), nicho_limpio, bool(marcar_demo), slug_final, codigo_limpio, num_wa_norm),
                 )
                 _sync_secuencia_tenants(cur)
                 _poblar_datos_base_nicho(cur, nuevo_id, nombre.strip(), nicho_limpio, forzar_sincronizacion=True)
-                return {"id": nuevo_id, "nombre": nombre.strip(), "slug": slug_final, "codigo_acceso": codigo_limpio}
+
+                dias_set = _parsear_dias_descanso(dias_descanso)
+                if dias_set:
+                    dias_str = ",".join(str(d) for d in sorted(dias_set))
+                    cur.execute(
+                        "UPDATE profesionales SET dias_descanso = %s WHERE tenant_id = %s;",
+                        (dias_str, nuevo_id),
+                    )
+
+                return {
+                    "id": nuevo_id,
+                    "nombre": nombre.strip(),
+                    "slug": slug_final,
+                    "codigo_acceso": codigo_limpio,
+                    "numero_whatsapp": num_wa_norm or "",
+                }
+    finally:
+        conn.close()
+
+
+def actualizar_dias_descanso_nicho(tenant_id: int, dias_descanso_raw: str) -> tuple[bool, str]:
+    dias_set = _parsear_dias_descanso(dias_descanso_raw)
+    dias_str = ",".join(str(d) for d in sorted(dias_set))
+    conn = get_db_connection()
+    try:
+        with conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE profesionales SET dias_descanso = %s WHERE tenant_id = %s;",
+                    (dias_str, int(tenant_id)),
+                )
+                if cur.rowcount == 0:
+                    cur.execute("SELECT nombre FROM tenants WHERE id = %s;", (int(tenant_id),))
+                    r = cur.fetchone()
+                    if not r:
+                        return False, "No se encontró el negocio."
+                    cur.execute(
+                        """
+                        INSERT INTO profesionales (tenant_id, nombre, especialidad, hora_apertura, hora_cierre, paso_min, dias_descanso, activo)
+                        VALUES (%s, %s, 'General', '08:00:00', '19:00:00', 30, %s, TRUE);
+                        """,
+                        (int(tenant_id), f"Atención {r[0]}", dias_str),
+                    )
+                if dias_set:
+                    return True, f"Días sin servicio configurados: {_formatear_dias_descanso(dias_set)}."
+                return True, "Sin días de descanso fijos (atiende todos los días)."
+    finally:
+        conn.close()
+
+
+def actualizar_numero_whatsapp_nicho(tenant_id: int, nuevo_numero: str) -> tuple[bool, str]:
+    num_norm = _normalizar_numero_whatsapp(nuevo_numero)
+    conn = get_db_connection()
+    try:
+        with conn:
+            with conn.cursor() as cur:
+                if not num_norm:
+                    cur.execute(
+                        "UPDATE tenants SET numero_whatsapp = NULL WHERE id = %s;",
+                        (int(tenant_id),),
+                    )
+                    return True, "Número de WhatsApp desvinculado."
+
+                cur.execute(
+                    """
+                    SELECT id, nombre
+                    FROM tenants
+                    WHERE numero_whatsapp = %s AND id != %s
+                    LIMIT 1;
+                    """,
+                    (num_norm, int(tenant_id)),
+                )
+                dup = cur.fetchone()
+                if dup:
+                    return False, f"Ese número ya está asignado a '{dup[1]}' (#{dup[0]})."
+
+                cur.execute(
+                    "UPDATE tenants SET numero_whatsapp = %s WHERE id = %s;",
+                    (num_norm, int(tenant_id)),
+                )
+                if cur.rowcount > 0:
+                    return True, f"Número {num_norm} asignado correctamente."
+                return False, "No se encontró el negocio."
     finally:
         conn.close()
 
@@ -657,8 +853,8 @@ def buscar_nicho_por_nombre_y_clave(nombre_ingresado: str, clave_ingresada: str)
     conn = get_db_connection()
     try:
         with conn.cursor() as cur:
-            cur.execute("SELECT id, nombre, tipo_nicho, slug, codigo_acceso, demo_activo FROM tenants ORDER BY id ASC;")
-            for tid, tnombre, tnicho, tslug, tcod, tdemo in cur.fetchall():
+            cur.execute("SELECT id, nombre, tipo_nicho, slug, codigo_acceso, demo_activo, numero_whatsapp FROM tenants ORDER BY id ASC;")
+            for tid, tnombre, tnicho, tslug, tcod, tdemo, twa in cur.fetchall():
                 if _normalizar_nombre(tnombre) == objetivo_norm:
                     clave_bd = (tcod or "").strip()
                     if clave_bd and hmac.compare_digest(clave_limpia, clave_bd):
@@ -669,6 +865,7 @@ def buscar_nicho_por_nombre_y_clave(nombre_ingresado: str, clave_ingresada: str)
                             "slug": tslug,
                             "codigo_acceso": clave_bd,
                             "demo_activo": bool(tdemo),
+                            "numero_whatsapp": twa or "",
                         }
             return None
     finally:
@@ -697,7 +894,7 @@ def obtener_nicho_por_id(tenant_id: int):
         with conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT id, nombre, tipo_nicho, slug, codigo_acceso, demo_activo
+                SELECT id, nombre, tipo_nicho, slug, codigo_acceso, demo_activo, numero_whatsapp
                 FROM tenants
                 WHERE id = %s
                 LIMIT 1;
@@ -714,6 +911,7 @@ def obtener_nicho_por_id(tenant_id: int):
                 "slug": row[3],
                 "codigo_acceso": row[4] or "",
                 "demo_activo": bool(row[5]),
+                "numero_whatsapp": row[6] or "",
             }
     finally:
         conn.close()
@@ -725,7 +923,7 @@ def obtener_nicho_por_slug(slug: str):
         with conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT id, nombre, tipo_nicho, slug, codigo_acceso, demo_activo
+                SELECT id, nombre, tipo_nicho, slug, codigo_acceso, demo_activo, numero_whatsapp
                 FROM tenants
                 WHERE LOWER(slug) = LOWER(%s)
                 LIMIT 1;
@@ -742,6 +940,7 @@ def obtener_nicho_por_slug(slug: str):
                 "slug": row[3],
                 "codigo_acceso": row[4] or "",
                 "demo_activo": bool(row[5]),
+                "numero_whatsapp": row[6] or "",
             }
     finally:
         conn.close()
@@ -754,7 +953,7 @@ def etiqueta_fecha_corta(d: date) -> str:
 def obtener_tenant_activo(cur):
     cur.execute(
         """
-        SELECT id, nombre, tipo_nicho, slug
+        SELECT id, nombre, tipo_nicho, slug, numero_whatsapp
         FROM tenants
         WHERE demo_activo = TRUE
         ORDER BY id ASC
@@ -763,14 +962,56 @@ def obtener_tenant_activo(cur):
     )
     row = cur.fetchone()
     if row:
-        return {"id": row[0], "nombre": row[1], "tipo_nicho": (row[2] or "general").lower(), "slug": row[3]}
+        return {
+            "id": row[0],
+            "nombre": row[1],
+            "tipo_nicho": (row[2] or "general").lower(),
+            "slug": row[3],
+            "numero_whatsapp": row[4] or "",
+        }
 
-    cur.execute("SELECT id, nombre, tipo_nicho, slug FROM tenants ORDER BY id ASC LIMIT 1;")
+    cur.execute("SELECT id, nombre, tipo_nicho, slug, numero_whatsapp FROM tenants ORDER BY id ASC LIMIT 1;")
     fallback = cur.fetchone()
     if fallback:
-        return {"id": fallback[0], "nombre": fallback[1], "tipo_nicho": (fallback[2] or "general").lower(), "slug": fallback[3]}
+        return {
+            "id": fallback[0],
+            "nombre": fallback[1],
+            "tipo_nicho": (fallback[2] or "general").lower(),
+            "slug": fallback[3],
+            "numero_whatsapp": fallback[4] or "",
+        }
 
-    return {"id": 1, "nombre": "Peluquería canina", "tipo_nicho": "canino", "slug": "peluqueria-canina"}
+    return {
+        "id": 1,
+        "nombre": "Peluquería canina",
+        "tipo_nicho": "canino",
+        "slug": "peluqueria-canina",
+        "numero_whatsapp": "",
+    }
+
+
+def obtener_tenant_por_numero_whatsapp(cur, numero_to: str):
+    num_norm = _normalizar_numero_whatsapp(numero_to)
+    if num_norm:
+        cur.execute(
+            """
+            SELECT id, nombre, tipo_nicho, slug, numero_whatsapp
+            FROM tenants
+            WHERE numero_whatsapp = %s
+            LIMIT 1;
+            """,
+            (num_norm,),
+        )
+        row = cur.fetchone()
+        if row:
+            return {
+                "id": row[0],
+                "nombre": row[1],
+                "tipo_nicho": (row[2] or "general").lower(),
+                "slug": row[3],
+                "numero_whatsapp": row[4] or "",
+            }
+    return obtener_tenant_activo(cur)
 
 
 def cambiar_tenant_demo(tenant_id_elegido: int):
@@ -787,6 +1028,26 @@ def cambiar_tenant_demo(tenant_id_elegido: int):
         conn.close()
 
 
+def _obtener_dias_descanso_nicho(cur, tenant_id: int) -> set[int]:
+    cur.execute(
+        """
+        SELECT dias_descanso
+        FROM profesionales
+        WHERE tenant_id = %s AND activo = TRUE
+        ORDER BY id ASC;
+        """,
+        (tenant_id,),
+    )
+    rows = cur.fetchall()
+    if not rows:
+        return set()
+    # Un día es "sin servicio" si todos los profesionales activos descansan ese día
+    sets_por_prof = [_parsear_dias_descanso(r[0]) for r in rows]
+    if not sets_por_prof:
+        return set()
+    return set.intersection(*sets_por_prof)
+
+
 def obtener_horas_disponibles(
     cur,
     tenant_id: int,
@@ -800,7 +1061,7 @@ def obtener_horas_disponibles(
 
     cur.execute(
         """
-        SELECT id, nombre, hora_apertura, hora_cierre, paso_min
+        SELECT id, nombre, hora_apertura, hora_cierre, paso_min, dias_descanso
         FROM profesionales
         WHERE tenant_id = %s AND activo = TRUE
         ORDER BY id ASC;
@@ -811,7 +1072,10 @@ def obtener_horas_disponibles(
 
     profesionales_cfg = []
     if rows_prof:
-        for pid, pnom, h_ap, h_ci, paso_p in rows_prof:
+        for pid, pnom, h_ap, h_ci, paso_p, d_desc in rows_prof:
+            dias_no_atiende = _parsear_dias_descanso(d_desc)
+            if fecha_obj.weekday() in dias_no_atiende:
+                continue
             ap = _parsear_hora(h_ap, apertura_defecto)
             ci = _parsear_hora(h_ci, cierre_defecto)
             paso = timedelta(minutes=max(15, int(paso_p or paso_defecto or 30)))
@@ -823,8 +1087,7 @@ def obtener_horas_disponibles(
                     "cierre": ci,
                     "paso": paso,
                 })
-
-    if not profesionales_cfg:
+    else:
         profesionales_cfg.append({
             "id": None,
             "nombre": "Atención General",
@@ -832,6 +1095,9 @@ def obtener_horas_disponibles(
             "cierre": cierre_defecto,
             "paso": timedelta(minutes=max(15, int(paso_defecto or 30))),
         })
+
+    if not profesionales_cfg:
+        return []
 
     ids_prof_validos = [p["id"] for p in profesionales_cfg if p["id"] is not None]
     cond_citas = _condicion_cuenta(cur, "citas")
@@ -904,13 +1170,17 @@ def obtener_horas_disponibles(
 
 def obtener_calendario_dias(cur, tenant_id: int, duracion_min: int, dias_adelante: int = 7):
     hoy = date.today()
+    dias_descanso_nicho = _obtener_dias_descanso_nicho(cur, tenant_id)
     dias = []
     for offset in range(dias_adelante):
         d = hoy + timedelta(days=offset)
-        horas = obtener_horas_disponibles(cur, tenant_id, d, duracion_min)
+        sin_servicio = d.weekday() in dias_descanso_nicho
+        horas = [] if sin_servicio else obtener_horas_disponibles(cur, tenant_id, d, duracion_min)
         dias.append({
             "fecha": d.isoformat(),
             "etiqueta": etiqueta_fecha_corta(d),
+            "nombre_dia": NOMBRES_DIAS_ES[d.weekday()],
+            "sin_servicio": sin_servicio,
             "cupos": len(horas),
             "horas": horas,
         })
@@ -933,13 +1203,22 @@ def _formatear_precio_cop(precio) -> str:
 def formatear_calendario(titulo_servicio: str, duracion_min: int, dias: list) -> str:
     dur_txt = _formatear_duracion(duracion_min)
     lineas = [f"📅 *Disponibilidad — {titulo_servicio} ({dur_txt})*\n"]
+    dias_sin_servicio = []
+
     for idx, d in enumerate(dias, start=1):
-        if d["cupos"] > 0:
+        if d.get("sin_servicio"):
+            lineas.append(f"{idx}. *{d['etiqueta']}* — 🚫 *No hay servicio* (día de descanso)")
+            dias_sin_servicio.append(f"{d['nombre_dia']} ({d['etiqueta']})")
+        elif d["cupos"] > 0:
             sufijo = "cupo libre" if d["cupos"] == 1 else "cupos libres"
             lineas.append(f"{idx}. *{d['etiqueta']}* — {d['cupos']} {sufijo}")
         else:
             lineas.append(f"{idx}. *{d['etiqueta']}* — Sin cupo disponible")
-    lineas.append("\nResponde con el *número* del día para ver las horas (o *0* para volver al menú).")
+
+    if dias_sin_servicio:
+        lineas.append(f"\n⚠️ *Días sin servicio:* {', '.join(dias_sin_servicio)}.")
+
+    lineas.append("Responde con el *número* de un día con servicio para ver las horas (o *0* para volver al menú).")
     return "\n".join(lineas)
 
 
@@ -1009,6 +1288,17 @@ def _menu_principal_texto(tenant: dict) -> str:
             "5. ❌ *Cancelar mi último turno*\n\n"
             "Escribe el *número* de la opción."
         )
+    if _es_nicho_odontologia(nombre, nicho):
+        return (
+            f"🦷 *{tenant['nombre']}* — _Atención Odontológica_\n"
+            "¿Cómo te podemos ayudar hoy?\n\n"
+            "1. 📅 *Agendar cita odontológica* (Valoración, Limpieza, Ortodoncia)\n"
+            "2. 🔍 *Consultar mis citas activas*\n"
+            "3. 📝 *Radicar solicitud o novedad*\n"
+            "4. 📋 *Ver estado de mis solicitudes*\n"
+            "5. ❌ *Cancelar mi última cita*\n\n"
+            "Escribe el *número* de la opción."
+        )
     if _es_nicho_salon(nombre, nicho):
         subtitulo = "Salón y estética"
     elif "conjunto" in nicho or "conjunto" in _normalizar_nombre(nombre):
@@ -1045,7 +1335,13 @@ def _generar_respuesta_bot(cur, tenant: dict, telefono: str, texto: str, cmd: st
             if not servicios:
                 return "Aún no hay servicios configurados para este negocio."
             es_canino = _es_nicho_canino(tenant.get("nombre", ""), tenant.get("tipo_nicho", ""))
-            titulo = "🛁 *Servicios y tarifas de referencia (Peluquería canina):*\n" if es_canino else "Selecciona una opción:\n"
+            es_odonto = _es_nicho_odontologia(tenant.get("nombre", ""), tenant.get("tipo_nicho", ""))
+            if es_canino:
+                titulo = "🛁 *Servicios y tarifas de referencia (Peluquería canina):*\n"
+            elif es_odonto:
+                titulo = "🦷 *Servicios odontológicos disponibles:*\n"
+            else:
+                titulo = "Selecciona una opción:\n"
             lineas = [titulo]
             for i, s in enumerate(servicios, start=1):
                 dur_txt = _formatear_duracion(s["duracion_min"])
@@ -1061,7 +1357,7 @@ def _generar_respuesta_bot(cur, tenant: dict, telefono: str, texto: str, cmd: st
 
         if cmd == "3":
             _guardar_sesion(cur, telefono, tenant_id, "esperando_unidad_pqrs", {})
-            return "Indica tu *referencia, nombre de mascota, área o identificación*:"
+            return "Indica tu *nombre completo, identificación o referencia*:"
 
         if cmd == "4":
             return _ver_pqrs(cur, telefono, tenant_id)
@@ -1087,6 +1383,11 @@ def _generar_respuesta_bot(cur, tenant: dict, telefono: str, texto: str, cmd: st
         if not cmd.isdigit() or not (1 <= int(cmd) <= len(dias)):
             return "Escribe el *número* de un día de la lista (o *0* para volver)."
         dia_sel = dias[int(cmd) - 1]
+        if dia_sel.get("sin_servicio"):
+            return (
+                f"🚫 El *{dia_sel['nombre_dia']}* (*{dia_sel['etiqueta']}*) *no hay servicio* en *{tenant['nombre']}*.\n"
+                "Por favor elige otro día de la lista (o *0* para volver al menú)."
+            )
         horas = dia_sel.get("horas") or []
         if not horas:
             return f"*{dia_sel['etiqueta']}* no tiene bloque disponible para *{servicio['nombre']}*. Elige otro día."
@@ -1190,7 +1491,7 @@ def _generar_respuesta_bot(cur, tenant: dict, telefono: str, texto: str, cmd: st
     if paso == "esperando_unidad_pqrs":
         datos["unidad"] = texto
         _guardar_sesion(cur, telefono, tenant_id, "esperando_desc_pqrs", datos)
-        return "Describe brevemente tu solicitud, novedad o cuidado especial:"
+        return "Describe brevemente tu solicitud, novedad o motivo de consulta:"
 
     if paso == "esperando_desc_pqrs":
         unidad = datos.get("unidad", "General")
@@ -1215,7 +1516,12 @@ def _generar_respuesta_bot(cur, tenant: dict, telefono: str, texto: str, cmd: st
     return _menu_principal_texto(tenant)
 
 
-def procesar_mensaje_whatsapp(telefono: str, cuerpo_mensaje: str, tenant_id_forzado: int = None) -> str:
+def procesar_mensaje_whatsapp(
+    telefono: str,
+    cuerpo_mensaje: str,
+    numero_destino_to: str = "",
+    tenant_id_forzado: int = None,
+) -> str:
     texto = (cuerpo_mensaje or "").strip()
     cmd = texto.lower()
 
@@ -1225,14 +1531,23 @@ def procesar_mensaje_whatsapp(telefono: str, cuerpo_mensaje: str, tenant_id_forz
         with conn:
             with conn.cursor() as cur:
                 if tenant_id_forzado is not None:
-                    cur.execute("SELECT id, nombre, tipo_nicho, slug FROM tenants WHERE id = %s;", (int(tenant_id_forzado),))
+                    cur.execute(
+                        "SELECT id, nombre, tipo_nicho, slug, numero_whatsapp FROM tenants WHERE id = %s;",
+                        (int(tenant_id_forzado),),
+                    )
                     r_t = cur.fetchone()
                     tenant = (
-                        {"id": r_t[0], "nombre": r_t[1], "tipo_nicho": (r_t[2] or "general").lower(), "slug": r_t[3]}
+                        {
+                            "id": r_t[0],
+                            "nombre": r_t[1],
+                            "tipo_nicho": (r_t[2] or "general").lower(),
+                            "slug": r_t[3],
+                            "numero_whatsapp": r_t[4] or "",
+                        }
                         if r_t else obtener_tenant_activo(cur)
                     )
                 else:
-                    tenant = obtener_tenant_activo(cur)
+                    tenant = obtener_tenant_por_numero_whatsapp(cur, numero_destino_to)
 
                 _poblar_datos_base_nicho(cur, tenant["id"], tenant["nombre"], tenant["tipo_nicho"])
 
@@ -1486,7 +1801,7 @@ def obtener_datos_panel(tenant_id: int):
             mes_actual = _periodo_actual_str()
             cur.execute(
                 """
-                SELECT id, nombre, tipo_nicho, demo_activo, slug
+                SELECT id, nombre, tipo_nicho, demo_activo, slug, numero_whatsapp
                 FROM tenants
                 ORDER BY id ASC;
                 """
@@ -1494,16 +1809,20 @@ def obtener_datos_panel(tenant_id: int):
             tenants = []
             for r in cur.fetchall():
                 uso_t = _resumen_uso_mensual(cur, r[0], mes_actual)
+                dias_desc_t = _obtener_dias_descanso_nicho(cur, r[0])
                 tenants.append({
                     "id": r[0],
                     "nombre": r[1],
                     "tipo_nicho": r[2],
                     "demo_activo": bool(r[3]),
                     "slug": r[4],
+                    "numero_whatsapp": r[5] or "",
+                    "dias_descanso_txt": _formatear_dias_descanso(dias_desc_t),
                     "uso_sms": uso_t,
                 })
 
             uso_actual = _resumen_uso_mensual(cur, tenant_id, mes_actual)
+            dias_desc_actual = _obtener_dias_descanso_nicho(cur, tenant_id)
 
             cols_citas = _cols_tabla(cur, "citas")
             tiene_fecha = "fecha" in cols_citas
@@ -1584,6 +1903,7 @@ def obtener_datos_panel(tenant_id: int):
             return {
                 "tenants": tenants,
                 "uso_sms": uso_actual,
+                "dias_descanso_txt": _formatear_dias_descanso(dias_desc_actual),
                 "cobrado_hoy": float(fin[0] or 0),
                 "por_cobrar_hoy": float(fin[1] or 0),
                 "total_acumulado": float(fin[2] or 0),
@@ -1618,12 +1938,20 @@ def _renderizar_crm_nicho(
         <div class="max-w-5xl mx-auto px-4 py-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
           <div>
             <span class="text-xs uppercase tracking-wider text-emerald-400 font-semibold">Espacio Independiente del Negocio</span>
-            <h1 class="text-xl font-bold flex items-center gap-2 mt-0.5">
+            <h1 class="text-xl font-bold flex flex-wrap items-center gap-2 mt-0.5">
               {{ tenant.nombre }}
               <span class="text-xs px-2.5 py-0.5 rounded-full bg-indigo-500/20 border border-indigo-400/30 text-indigo-200">
                 Nicho #{{ tenant.id }}
               </span>
+              {% if tenant.numero_whatsapp %}
+              <span class="text-xs px-2.5 py-0.5 rounded-full bg-emerald-500/20 border border-emerald-400/30 text-emerald-200 font-mono">
+                {{ tenant.numero_whatsapp }}
+              </span>
+              {% endif %}
             </h1>
+            <p class="text-xs text-slate-300 mt-1">
+              Días sin servicio: <span class="font-semibold text-amber-300">{{ datos.dias_descanso_txt }}</span>
+            </p>
           </div>
 
           {% if modo_demo_selector %}
@@ -1975,13 +2303,14 @@ def _renderizar_tarjeta_acceso_negocio(error_msg: str = None, modo_registro: boo
             <input type="hidden" name="accion_form" value="registrar">
             <div>
               <label class="block text-sm font-medium text-slate-800 mb-1">Usuario / Negocio:</label>
-              <input type="text" name="usuario_negocio" required autofocus placeholder="Ej. Salón Estilo"
+              <input type="text" name="usuario_negocio" required autofocus placeholder="Ej. Clínica Dental Sonrisas"
                 class="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm text-slate-900 focus:outline-none focus:border-blue-600">
             </div>
             <div>
               <label class="block text-sm font-medium text-slate-800 mb-1">Tipo de negocio:</label>
               <select name="tipo_nicho"
                 class="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm text-slate-900 bg-white focus:outline-none focus:border-blue-600">
+                <option value="odontologia">Clínica Odontológica / Salud</option>
                 <option value="salon">Salón / Peinados</option>
                 <option value="canino">Estética Canina</option>
                 <option value="conjunto">Conjunto / Administración</option>
@@ -2237,7 +2566,7 @@ def ruta_admin_ventas():
             <div>
               <span class="text-xs uppercase tracking-wider text-indigo-400 font-semibold">Administración y Ventas</span>
               <h1 class="text-xl font-bold mt-1">Gestión de Nichos</h1>
-              <p class="text-xs text-slate-400 mt-1">Crea cuentas independientes para cada cliente y gestiona tu demo de venta.</p>
+              <p class="text-xs text-slate-400 mt-1">Crea cuentas independientes para cada cliente, su línea WhatsApp y días sin servicio.</p>
             </div>
             {% if error_login %}
               <div class="bg-rose-500/15 border border-rose-500/40 text-rose-200 text-xs rounded-xl px-3 py-2">{{ error_login }}</div>
@@ -2265,10 +2594,26 @@ def ruta_admin_ventas():
             nombre_nuevo = (request.form.get("nombre") or "").strip()
             tipo_nuevo = (request.form.get("tipo_nicho") or "general").strip()
             codigo_nuevo = (request.form.get("codigo_acceso") or "").strip()
+            numero_wa_nuevo = (request.form.get("numero_whatsapp") or "").strip()
+            dias_desc_nuevo = (request.form.get("dias_descanso") or "").strip()
             marcar_demo = request.form.get("marcar_demo") == "1"
-            if nombre_nuevo and not existe_nicho_por_nombre(nombre_nuevo):
-                crear_nicho_independiente(nombre_nuevo, tipo_nuevo, codigo_nuevo, marcar_demo=marcar_demo)
-            return redirect("/admin")
+            if not nombre_nuevo:
+                msg_admin_err = "Debes escribir el nombre del negocio."
+            elif existe_nicho_por_nombre(nombre_nuevo):
+                msg_admin_err = "Ya existe un negocio con ese nombre."
+            else:
+                try:
+                    creado = crear_nicho_independiente(
+                        nombre_nuevo,
+                        tipo_nuevo,
+                        codigo_nuevo,
+                        marcar_demo=marcar_demo,
+                        numero_whatsapp=numero_wa_nuevo,
+                        dias_descanso=dias_desc_nuevo,
+                    )
+                    msg_admin_ok = f"Negocio '{creado['nombre']}' (#{creado['id']}) creado correctamente."
+                except psycopg2.IntegrityError:
+                    msg_admin_err = "Ese número de WhatsApp ya está asignado a otro negocio."
         elif accion == "activar_demo":
             tid_demo = request.form.get("tenant_id")
             if tid_demo:
@@ -2292,15 +2637,34 @@ def ruta_admin_ventas():
                     msg_admin_ok = f"Contraseña actualizada para '{nicho_obj['nombre']}' (#{nicho_obj['id']})."
                 else:
                     msg_admin_err = "No se pudo actualizar la contraseña."
+        elif accion == "actualizar_whatsapp_nicho":
+            tid_wa = (request.form.get("tenant_id") or "").strip()
+            nuevo_wa = (request.form.get("numero_whatsapp") or "").strip()
+            if tid_wa.isdigit():
+                ok_wa, texto_wa = actualizar_numero_whatsapp_nicho(int(tid_wa), nuevo_wa)
+                if ok_wa:
+                    msg_admin_ok = texto_wa
+                else:
+                    msg_admin_err = texto_wa
+        elif accion == "actualizar_descanso_nicho":
+            tid_desc = (request.form.get("tenant_id") or "").strip()
+            nuevo_desc = (request.form.get("dias_descanso") or "").strip()
+            if tid_desc.isdigit():
+                ok_d, texto_d = actualizar_dias_descanso_nicho(int(tid_desc), nuevo_desc)
+                if ok_d:
+                    msg_admin_ok = texto_d
+                else:
+                    msg_admin_err = texto_d
 
     conn = get_db_connection()
     try:
         with conn.cursor() as cur:
             mes_actual = _periodo_actual_str()
-            cur.execute("SELECT id, nombre, tipo_nicho, demo_activo, slug, codigo_acceso FROM tenants ORDER BY id ASC;")
+            cur.execute("SELECT id, nombre, tipo_nicho, demo_activo, slug, codigo_acceso, numero_whatsapp FROM tenants ORDER BY id ASC;")
             nichos = []
             for r in cur.fetchall():
                 uso_n = _resumen_uso_mensual(cur, r[0], mes_actual)
+                dias_n = _obtener_dias_descanso_nicho(cur, r[0])
                 nichos.append({
                     "id": r[0],
                     "nombre": r[1],
@@ -2308,6 +2672,9 @@ def ruta_admin_ventas():
                     "demo_activo": bool(r[3]),
                     "slug": r[4],
                     "codigo_acceso": r[5],
+                    "numero_whatsapp": r[6] or "",
+                    "dias_descanso_txt": _formatear_dias_descanso(dias_n),
+                    "dias_descanso_raw": ",".join(str(d) for d in sorted(dias_n)),
                     "uso_sms": uso_n,
                 })
     finally:
@@ -2327,7 +2694,7 @@ def ruta_admin_ventas():
         <div class="max-w-5xl mx-auto px-4 py-4 flex items-center justify-between">
           <div>
             <span class="text-xs uppercase tracking-wider text-indigo-400 font-semibold">Consola Comercial</span>
-            <h1 class="text-xl font-bold">Nichos Independientes y Demo de Venta</h1>
+            <h1 class="text-xl font-bold">Nichos Independientes, Líneas y Descansos</h1>
           </div>
           <div class="flex items-center gap-2">
             <a href="/negocio" class="text-xs bg-emerald-500/20 text-emerald-300 border border-emerald-400/30 hover:bg-emerald-500/30 px-3 py-1.5 rounded-xl transition">Ingreso /negocio</a>
@@ -2350,31 +2717,42 @@ def ruta_admin_ventas():
 
         <section class="bg-white rounded-2xl p-5 shadow-sm border border-slate-200">
           <h2 class="font-bold text-slate-800 mb-3">➕ Crear nuevo nicho independiente para cliente</h2>
-          <form method="POST" class="grid grid-cols-1 sm:grid-cols-4 gap-3 items-end">
+          <form method="POST" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3 items-end">
             <input type="hidden" name="accion" value="crear_nicho">
             <div>
               <label class="block text-xs font-semibold text-slate-600 mb-1">Usuario / Negocio</label>
-              <input type="text" name="nombre" required placeholder="Ej. Salón Estilo"
+              <input type="text" name="nombre" required placeholder="Ej. Clínica Dental Sonrisas"
                 class="w-full border border-slate-300 rounded-xl px-3 py-2 text-sm">
             </div>
             <div>
               <label class="block text-xs font-semibold text-slate-600 mb-1">Tipo de nicho</label>
               <select name="tipo_nicho" class="w-full border border-slate-300 rounded-xl px-3 py-2 text-sm bg-white">
+                <option value="odontologia">Clínica Odontológica / Salud</option>
                 <option value="salon">Salón / Peinados</option>
                 <option value="canino">Estética Canina</option>
                 <option value="conjunto">Conjunto / Administración</option>
-                <option value="general">General / Consultorio</option>
+                <option value="general">General</option>
               </select>
             </div>
             <div>
+              <label class="block text-xs font-semibold text-slate-600 mb-1">Número WhatsApp</label>
+              <input type="text" name="numero_whatsapp" placeholder="Ej. +573001234567"
+                class="w-full border border-slate-300 rounded-xl px-3 py-2 text-sm font-mono">
+            </div>
+            <div>
+              <label class="block text-xs font-semibold text-slate-600 mb-1">Días sin servicio</label>
+              <input type="text" name="dias_descanso" placeholder="Ej. martes o miércoles"
+                class="w-full border border-slate-300 rounded-xl px-3 py-2 text-sm">
+            </div>
+            <div>
               <label class="block text-xs font-semibold text-slate-600 mb-1">Contraseña</label>
-              <input type="text" name="codigo_acceso" placeholder="Ej. estilo123 (auto si vacío)"
+              <input type="text" name="codigo_acceso" placeholder="Auto si vacío"
                 class="w-full border border-slate-300 rounded-xl px-3 py-2 text-sm">
             </div>
             <div class="flex items-center gap-3">
               <label class="flex items-center gap-1.5 text-xs text-slate-700">
                 <input type="checkbox" name="marcar_demo" value="1" class="rounded">
-                Demo activa
+                Demo
               </label>
               <button type="submit" class="bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold px-4 py-2 rounded-xl transition">
                 Crear
@@ -2386,7 +2764,7 @@ def ruta_admin_ventas():
         <section class="bg-white rounded-2xl shadow-sm border border-slate-200 overflow-hidden">
           <div class="px-5 py-4 border-b border-slate-100 flex items-center justify-between">
             <h2 class="font-bold text-slate-800">🏢 Nichos registrados ({{ nichos|length }})</h2>
-            <span class="text-xs text-slate-500">Margen aviso: 1.800 · Tope ref.: 2.000 msg/mes</span>
+            <span class="text-xs text-slate-500">Días descanso: <code class="bg-slate-100 px-1.5 py-0.5 rounded">martes</code>, <code class="bg-slate-100 px-1.5 py-0.5 rounded">miércoles</code>, etc.</span>
           </div>
           <div class="divide-y divide-slate-100">
             {% for n in nichos %}
@@ -2396,27 +2774,22 @@ def ruta_admin_ventas():
                   <div class="flex flex-wrap items-center gap-2">
                     <span class="font-bold text-slate-900">{{ n.nombre }}</span>
                     <span class="text-xs px-2 py-0.5 rounded-full bg-slate-100 text-slate-600">#{{ n.id }} · {{ n.tipo_nicho }}</span>
-                    {% if n.demo_activo %}
-                      <span class="text-xs px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-700 font-semibold">Demo activa</span>
-                    {% endif %}
-                    {% if n.uso_sms.estado == 'tope_superado' %}
-                      <span class="text-xs px-2 py-0.5 rounded-full bg-rose-100 text-rose-700 font-semibold">
-                        {{ n.uso_sms.total }}/2.000 msg · Excedente {{ n.uso_sms.excedentes }}
-                      </span>
-                    {% elif n.uso_sms.estado == 'margen_alerta' %}
-                      <span class="text-xs px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 font-semibold">
-                        {{ n.uso_sms.total }}/2.000 msg · Margen 1.800
-                      </span>
+                    <span class="text-xs px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 font-semibold">
+                      Sin servicio: {{ n.dias_descanso_txt }}
+                    </span>
+                    {% if n.numero_whatsapp %}
+                      <span class="text-xs px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 font-mono font-semibold">{{ n.numero_whatsapp }}</span>
                     {% else %}
-                      <span class="text-xs px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 font-semibold">
-                        {{ n.uso_sms.total }}/2.000 msg
-                      </span>
+                      <span class="text-xs px-2 py-0.5 rounded-full bg-slate-100 text-slate-600 font-medium">Sin línea propia (usa Sandbox)</span>
+                    {% endif %}
+                    {% if n.demo_activo %}
+                      <span class="text-xs px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-700 font-semibold">Demo activa</span>
                     {% endif %}
                   </div>
                   <p class="text-xs text-slate-600">
                     Usuario / Negocio: <span class="font-semibold text-slate-800">{{ n.nombre }}</span>
                     · Contraseña actual: <span class="font-mono bg-slate-100 px-2 py-0.5 rounded text-slate-800">{{ n.codigo_acceso }}</span>
-                    · Mes {{ n.uso_sms.periodo_mes }} (In: {{ n.uso_sms.entrantes }} / Out: {{ n.uso_sms.salientes }})
+                    · Mes {{ n.uso_sms.periodo_mes }} ({{ n.uso_sms.total }}/2.000 msg)
                   </p>
                 </div>
                 <div class="flex flex-wrap items-center gap-2">
@@ -2440,16 +2813,40 @@ def ruta_admin_ventas():
                 </div>
               </div>
 
-              <form method="POST" class="flex flex-col sm:flex-row sm:items-center gap-2 bg-slate-50 border border-slate-200/80 rounded-xl p-2.5">
-                <input type="hidden" name="accion" value="cambiar_clave_nicho">
-                <input type="hidden" name="tenant_id" value="{{ n.id }}">
-                <label class="text-xs font-semibold text-slate-600 shrink-0">🔑 Nueva clave para {{ n.nombre }}:</label>
-                <input type="text" name="nueva_clave" minlength="4" required placeholder="Escribe nueva contraseña"
-                  class="flex-1 bg-white border border-slate-300 rounded-lg px-3 py-1.5 text-xs text-slate-900 focus:outline-none focus:border-indigo-500">
-                <button type="submit" class="text-xs bg-slate-900 hover:bg-indigo-600 text-white px-3.5 py-1.5 rounded-lg font-semibold transition shrink-0">
-                  Cambiar clave
-                </button>
-              </form>
+              <div class="grid grid-cols-1 md:grid-cols-3 gap-2">
+                <form method="POST" class="flex flex-col sm:flex-row sm:items-center gap-2 bg-slate-50 border border-slate-200/80 rounded-xl p-2.5">
+                  <input type="hidden" name="accion" value="actualizar_whatsapp_nicho">
+                  <input type="hidden" name="tenant_id" value="{{ n.id }}">
+                  <label class="text-xs font-semibold text-slate-600 shrink-0">📱 Línea WA:</label>
+                  <input type="text" name="numero_whatsapp" value="{{ n.numero_whatsapp }}" placeholder="Ej. +573001234567"
+                    class="flex-1 bg-white border border-slate-300 rounded-lg px-2.5 py-1.5 text-xs font-mono text-slate-900 focus:outline-none focus:border-emerald-500">
+                  <button type="submit" class="text-xs bg-emerald-600 hover:bg-emerald-700 text-white px-3 py-1.5 rounded-lg font-semibold transition shrink-0">
+                    Guardar
+                  </button>
+                </form>
+
+                <form method="POST" class="flex flex-col sm:flex-row sm:items-center gap-2 bg-slate-50 border border-slate-200/80 rounded-xl p-2.5">
+                  <input type="hidden" name="accion" value="actualizar_descanso_nicho">
+                  <input type="hidden" name="tenant_id" value="{{ n.id }}">
+                  <label class="text-xs font-semibold text-slate-600 shrink-0">🚫 Sin servicio:</label>
+                  <input type="text" name="dias_descanso" value="{{ n.dias_descanso_raw }}" placeholder="Ej. martes o miércoles"
+                    class="flex-1 bg-white border border-slate-300 rounded-lg px-2.5 py-1.5 text-xs text-slate-900 focus:outline-none focus:border-amber-500">
+                  <button type="submit" class="text-xs bg-amber-600 hover:bg-amber-700 text-white px-3 py-1.5 rounded-lg font-semibold transition shrink-0">
+                    Guardar
+                  </button>
+                </form>
+
+                <form method="POST" class="flex flex-col sm:flex-row sm:items-center gap-2 bg-slate-50 border border-slate-200/80 rounded-xl p-2.5">
+                  <input type="hidden" name="accion" value="cambiar_clave_nicho">
+                  <input type="hidden" name="tenant_id" value="{{ n.id }}">
+                  <label class="text-xs font-semibold text-slate-600 shrink-0">🔑 Clave:</label>
+                  <input type="text" name="nueva_clave" minlength="4" required placeholder="Nueva contraseña"
+                    class="flex-1 bg-white border border-slate-300 rounded-lg px-2.5 py-1.5 text-xs text-slate-900 focus:outline-none focus:border-indigo-500">
+                  <button type="submit" class="text-xs bg-slate-900 hover:bg-indigo-600 text-white px-3 py-1.5 rounded-lg font-semibold transition shrink-0">
+                    Cambiar
+                  </button>
+                </form>
+              </div>
             </div>
             {% endfor %}
           </div>
@@ -2508,10 +2905,16 @@ def ruta_panel_demo():
 
 
 @multi_bp.route("/whatsapp/demo", methods=["POST"])
-def ruta_whatsapp_demo():
-    telefono = request.form.get("From", "")
+@multi_bp.route("/whatsapp/webhook", methods=["POST"])
+def ruta_whatsapp_webhook():
+    telefono_cliente = request.form.get("From", "")
+    numero_negocio = request.form.get("To", "")
     cuerpo = request.form.get("Body", "")
-    respuesta = procesar_mensaje_whatsapp(telefono, cuerpo)
+    respuesta = procesar_mensaje_whatsapp(
+        telefono_cliente,
+        cuerpo,
+        numero_destino_to=numero_negocio,
+    )
     resp = MessagingResponse()
     resp.message(respuesta)
     return str(resp), 200
