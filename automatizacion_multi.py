@@ -662,7 +662,7 @@ def _poblar_datos_base_nicho(cur, tid: int, tnombre: str, tnicho: str, forzar_si
     cur.execute(f"SELECT COUNT(*) FROM servicios WHERE {cond_srv};", _params_cuenta(cur, "servicios", tid))
     total_srv = int(cur.fetchone()[0] or 0)
 
-    if total_srv == 0 or forzar_sincronizacion or es_canino or es_odonto or es_educacion:
+    if total_srv == 0 or forzar_sincronizacion:
         _sincronizar_servicios_nicho(cur, tid, items_base)
 
 
@@ -1562,6 +1562,87 @@ def _listar_servicios(cur, tenant_id: int):
     ]
 
 
+def _listar_todos_servicios_panel(cur, tenant_id: int):
+    cond_srv = _condicion_cuenta(cur, "servicios")
+    cur.execute(
+        f"""
+        SELECT id, nombre, duracion_min, COALESCE(precio, 0), COALESCE(activo, TRUE)
+        FROM servicios
+        WHERE {cond_srv}
+        ORDER BY id ASC;
+        """,
+        _params_cuenta(cur, "servicios", tenant_id),
+    )
+    return [
+        {
+            "id": r[0],
+            "nombre": r[1],
+            "duracion_min": int(r[2] or 30),
+            "precio": float(r[3] or 0),
+            "activo": bool(r[4]),
+        }
+        for r in cur.fetchall()
+    ]
+
+
+def crear_servicio_nicho(tenant_id: int, nombre: str, duracion_min: int, precio: float) -> tuple[bool, str]:
+    nombre_limpio = re.sub(r"\s+", " ", (nombre or "")).strip()
+    if len(nombre_limpio) < 2:
+        return False, "El nombre del servicio debe tener al menos 2 caracteres."
+    dur = max(5, int(duracion_min or 30))
+    pre = max(0.0, float(precio or 0))
+    conn = get_db_connection()
+    try:
+        with conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO servicios (tenant_id, nombre, duracion_min, precio, activo)
+                    VALUES (%s, %s, %s, %s, TRUE);
+                    """,
+                    (int(tenant_id), nombre_limpio, dur, pre),
+                )
+        return True, f"Servicio '{nombre_limpio}' agregado."
+    finally:
+        conn.close()
+
+
+def actualizar_servicio_nicho(
+    tenant_id: int,
+    servicio_id: int,
+    nombre: str,
+    duracion_min: int,
+    precio: float,
+    activo: bool = True,
+) -> tuple[bool, str]:
+    nombre_limpio = re.sub(r"\s+", " ", (nombre or "")).strip()
+    if len(nombre_limpio) < 2:
+        return False, "El nombre del servicio debe tener al menos 2 caracteres."
+    dur = max(5, int(duracion_min or 30))
+    pre = max(0.0, float(precio or 0))
+    conn = get_db_connection()
+    try:
+        with conn:
+            with conn.cursor() as cur:
+                cond_srv = _condicion_cuenta(cur, "servicios")
+                cur.execute(
+                    f"""
+                    UPDATE servicios
+                    SET nombre = %s,
+                        duracion_min = %s,
+                        precio = %s,
+                        activo = %s
+                    WHERE id = %s AND {cond_srv};
+                    """,
+                    (nombre_limpio, dur, pre, bool(activo), int(servicio_id)) + _params_cuenta(cur, "servicios", int(tenant_id)),
+                )
+                if cur.rowcount > 0:
+                    return True, f"Servicio '{nombre_limpio}' actualizado."
+                return False, "No se encontró el servicio en este negocio."
+    finally:
+        conn.close()
+
+
 def _menu_principal_texto(tenant: dict, nombre_cliente: str = "") -> str:
     nicho = (tenant.get("tipo_nicho") or "").lower()
     nombre = (tenant.get("nombre") or "")
@@ -2341,6 +2422,7 @@ def obtener_datos_panel(tenant_id: int):
 
             uso_actual = _resumen_uso_mensual(cur, tenant_id, mes_actual)
             dias_desc_actual = _obtener_dias_descanso_nicho(cur, tenant_id)
+            servicios_nicho = _listar_todos_servicios_panel(cur, tenant_id)
 
             cols_citas = _cols_tabla(cur, "citas")
             tiene_fecha = "fecha" in cols_citas
@@ -2426,6 +2508,7 @@ def obtener_datos_panel(tenant_id: int):
                 "tenants": tenants,
                 "uso_sms": uso_actual,
                 "dias_descanso_txt": _formatear_dias_descanso(dias_desc_actual),
+                "servicios": servicios_nicho,
                 "cobrado_hoy": float(fin[0] or 0),
                 "por_cobrar_hoy": float(fin[1] or 0),
                 "total_acumulado": float(fin[2] or 0),
@@ -2444,9 +2527,12 @@ def _renderizar_crm_nicho(
     modo_demo_selector: bool = False,
     msg_clave_ok: str = None,
     msg_clave_err: str = None,
+    url_panel_propio: str = None,
 ):
     url_logout = url_for("multi_bp.ruta_logout_negocio")
-    url_actualizar = url_for("multi_bp.ruta_panel_demo") if modo_demo_selector else url_for("multi_bp.ruta_acceso_por_nombre_y_clave")
+    url_actualizar = url_panel_propio or (
+        url_for("multi_bp.ruta_panel_demo") if modo_demo_selector else url_for("multi_bp.ruta_acceso_por_nombre_y_clave")
+    )
     modo_rec_actual = tenant.get("modo_recordatorio") or "24h"
 
     html = """
@@ -2599,6 +2685,7 @@ def _renderizar_crm_nicho(
             <form action="/admin/cita-accion" method="POST">
               <input type="hidden" name="tenant_id" value="{{ tenant.id }}">
               <input type="hidden" name="origen" value="{{ 'demo' if modo_demo_selector else 'negocio' }}">
+              <input type="hidden" name="return_url" value="{{ url_actualizar }}">
               <input type="hidden" name="cita_id" value="0">
               <input type="hidden" name="accion" value="limpiar_alertas">
               <button type="submit" class="text-xs bg-rose-600 hover:bg-rose-700 text-white px-3 py-1 rounded-lg font-medium transition">Marcar vistas</button>
@@ -2660,6 +2747,7 @@ def _renderizar_crm_nicho(
                 <form action="/admin/cita-accion" method="POST">
                   <input type="hidden" name="tenant_id" value="{{ tenant.id }}">
                   <input type="hidden" name="origen" value="{{ 'demo' if modo_demo_selector else 'negocio' }}">
+                  <input type="hidden" name="return_url" value="{{ url_actualizar }}">
                   <input type="hidden" name="cita_id" value="{{ c.id }}">
                   <input type="hidden" name="accion" value="pagar">
                   <button type="submit" class="text-xs bg-emerald-600 hover:bg-emerald-700 text-white px-3 py-1.5 rounded-lg font-medium transition">Cobrar</button>
@@ -2668,6 +2756,7 @@ def _renderizar_crm_nicho(
                 <form action="/admin/cita-accion" method="POST">
                   <input type="hidden" name="tenant_id" value="{{ tenant.id }}">
                   <input type="hidden" name="origen" value="{{ 'demo' if modo_demo_selector else 'negocio' }}">
+                  <input type="hidden" name="return_url" value="{{ url_actualizar }}">
                   <input type="hidden" name="cita_id" value="{{ c.id }}">
                   <input type="hidden" name="accion" value="cancelar">
                   <button type="submit" class="text-xs bg-slate-200 hover:bg-rose-600 hover:text-white text-slate-700 px-3 py-1.5 rounded-lg font-medium transition">Cancelar</button>
@@ -2703,6 +2792,71 @@ def _renderizar_crm_nicho(
         </section>
 
         {% if not modo_demo_selector %}
+        <section class="bg-white rounded-2xl p-5 shadow-sm border border-slate-200/80 space-y-5">
+          <div>
+            <h2 class="font-bold text-slate-800 text-sm">✂️ Servicios, Precios y Duraciones</h2>
+            <p class="text-xs text-slate-500">Agrega servicios o ajusta precios y minutos de atención solo para {{ tenant.nombre }}.</p>
+          </div>
+
+          <form action="/negocio/servicios" method="POST" class="grid grid-cols-1 sm:grid-cols-4 gap-3 items-end pb-4 border-b border-slate-100">
+            <input type="hidden" name="tenant_id" value="{{ tenant.id }}">
+            <input type="hidden" name="accion_srv" value="crear">
+            <div class="sm:col-span-2">
+              <label class="block text-xs font-semibold text-slate-600 mb-1">Nuevo servicio</label>
+              <input type="text" name="nombre" required placeholder="Ej. Limpieza facial profunda"
+                class="w-full border border-slate-300 rounded-xl px-3 py-2 text-sm text-slate-900">
+            </div>
+            <div>
+              <label class="block text-xs font-semibold text-slate-600 mb-1">Duración (min)</label>
+              <input type="number" name="duracion_min" value="45" min="5" step="5" required
+                class="w-full border border-slate-300 rounded-xl px-3 py-2 text-sm text-slate-900">
+            </div>
+            <div class="flex gap-2">
+              <div class="flex-1">
+                <label class="block text-xs font-semibold text-slate-600 mb-1">Precio ($)</label>
+                <input type="number" name="precio" value="50000" min="0" step="1000" required
+                  class="w-full border border-slate-300 rounded-xl px-3 py-2 text-sm text-slate-900">
+              </div>
+              <button type="submit" class="self-end bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold px-4 py-2 rounded-xl transition shrink-0">
+                Agregar
+              </button>
+            </div>
+          </form>
+
+          <div class="space-y-2.5">
+            {% for srv in datos.servicios %}
+            <form action="/negocio/servicios" method="POST" class="grid grid-cols-1 md:grid-cols-12 gap-2 items-center bg-slate-50 border border-slate-200/80 rounded-xl p-3">
+              <input type="hidden" name="tenant_id" value="{{ tenant.id }}">
+              <input type="hidden" name="accion_srv" value="actualizar">
+              <input type="hidden" name="servicio_id" value="{{ srv.id }}">
+              <div class="md:col-span-5">
+                <input type="text" name="nombre" value="{{ srv.nombre }}" required
+                  class="w-full bg-white border border-slate-300 rounded-lg px-2.5 py-1.5 text-xs font-semibold text-slate-900">
+              </div>
+              <div class="md:col-span-2">
+                <input type="number" name="duracion_min" value="{{ srv.duracion_min }}" min="5" step="5" required
+                  class="w-full bg-white border border-slate-300 rounded-lg px-2.5 py-1.5 text-xs text-slate-900">
+              </div>
+              <div class="md:col-span-2">
+                <input type="number" name="precio" value="{{ srv.precio|int }}" min="0" step="1000" required
+                  class="w-full bg-white border border-slate-300 rounded-lg px-2.5 py-1.5 text-xs text-slate-900">
+              </div>
+              <div class="md:col-span-1 flex items-center gap-1">
+                <input type="checkbox" name="activo" value="1" {% if srv.activo %}checked{% endif %} class="rounded">
+                <span class="text-xs text-slate-600">Activo</span>
+              </div>
+              <div class="md:col-span-2 flex justify-end">
+                <button type="submit" class="w-full bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold px-3 py-1.5 rounded-lg transition">
+                  Guardar
+                </button>
+              </div>
+            </form>
+            {% else %}
+            <p class="text-xs text-slate-400">No hay servicios registrados en este negocio.</p>
+            {% endfor %}
+          </div>
+        </section>
+
         <section class="bg-white rounded-2xl p-5 shadow-sm border border-slate-200/80 space-y-5">
           <div>
             <h2 class="font-bold text-slate-800 text-sm">⚙️ Personalización, Recordatorios y Seguridad</h2>
@@ -2956,6 +3110,65 @@ def ruta_logout_negocio():
     return resp
 
 
+@multi_bp.route("/negocio/servicios", methods=["POST"])
+def ruta_servicios_negocio():
+    inicializar_esquema_multi()
+    nicho_actual = _obtener_nicho_autenticado_actual()
+    if not nicho_actual:
+        return redirect(url_for("multi_bp.ruta_acceso_por_nombre_y_clave"))
+
+    tenant_id_raw = (request.form.get("tenant_id") or "").strip()
+    if tenant_id_raw and tenant_id_raw.isdigit() and int(tenant_id_raw) != int(nicho_actual["id"]):
+        return redirect(url_for("multi_bp.ruta_acceso_por_nombre_y_clave"))
+
+    accion_srv = (request.form.get("accion_srv") or "").strip()
+    nombre_srv = (request.form.get("nombre") or "").strip()
+    duracion_raw = (request.form.get("duracion_min") or "30").strip()
+    precio_raw = (request.form.get("precio") or "0").strip()
+
+    try:
+        duracion_val = int(float(duracion_raw))
+    except ValueError:
+        duracion_val = 30
+    try:
+        precio_val = float(precio_raw)
+    except ValueError:
+        precio_val = 0.0
+
+    if accion_srv == "crear":
+        ok, msg = crear_servicio_nicho(nicho_actual["id"], nombre_srv, duracion_val, precio_val)
+    elif accion_srv == "actualizar":
+        srv_id_raw = (request.form.get("servicio_id") or "").strip()
+        activo_val = request.form.get("activo") == "1"
+        if not srv_id_raw.isdigit():
+            ok, msg = False, "Servicio inválido."
+        else:
+            ok, msg = actualizar_servicio_nicho(
+                nicho_actual["id"],
+                int(srv_id_raw),
+                nombre_srv,
+                duracion_val,
+                precio_val,
+                activo=activo_val,
+            )
+    else:
+        ok, msg = False, "Acción de servicio no válida."
+
+    nicho_actual = obtener_nicho_por_id(nicho_actual["id"]) or nicho_actual
+    datos = obtener_datos_panel(nicho_actual["id"])
+    bi = obtener_analitica_bi(nicho_actual["id"])
+    pqrs_lista = obtener_pqrs_panel(nicho_actual["id"])
+    return _renderizar_crm_nicho(
+        nicho_actual,
+        datos,
+        bi,
+        pqrs_lista,
+        modo_demo_selector=False,
+        msg_clave_ok=msg if ok else None,
+        msg_clave_err=None if ok else msg,
+    )
+
+
 @multi_bp.route("/negocio/personalizar", methods=["POST"])
 def ruta_personalizar_negocio():
     inicializar_esquema_multi()
@@ -3135,6 +3348,7 @@ def ruta_negocio_independiente(slug: str):
 
     cookie_name = f"nicho_auth_{nicho['id']}"
     error_msg = None
+    url_propia = url_for("multi_bp.ruta_negocio_independiente", slug=nicho["slug"])
 
     if request.method == "POST":
         bloqueado, seg_restantes = _esta_bloqueado_login("slug", nicho["slug"] or str(nicho["id"]))
@@ -3148,7 +3362,14 @@ def ruta_negocio_independiente(slug: str):
                 datos = obtener_datos_panel(nicho["id"])
                 bi = obtener_analitica_bi(nicho["id"])
                 pqrs_lista = obtener_pqrs_panel(nicho["id"])
-                resp = _renderizar_crm_nicho(nicho, datos, bi, pqrs_lista, modo_demo_selector=False)
+                resp = _renderizar_crm_nicho(
+                    nicho,
+                    datos,
+                    bi,
+                    pqrs_lista,
+                    modo_demo_selector=False,
+                    url_panel_propio=url_propia,
+                )
                 _set_cookie_segura(resp, "nicho_sesion_id", str(nicho["id"]))
                 _set_cookie_segura(resp, cookie_name, _firmar_token_nicho(nicho["id"], nicho["codigo_acceso"]))
                 return resp
@@ -3160,7 +3381,14 @@ def ruta_negocio_independiente(slug: str):
         datos = obtener_datos_panel(nicho["id"])
         bi = obtener_analitica_bi(nicho["id"])
         pqrs_lista = obtener_pqrs_panel(nicho["id"])
-        return _renderizar_crm_nicho(nicho, datos, bi, pqrs_lista, modo_demo_selector=False)
+        return _renderizar_crm_nicho(
+            nicho,
+            datos,
+            bi,
+            pqrs_lista,
+            modo_demo_selector=False,
+            url_panel_propio=url_propia,
+        )
 
     login_html = """
     <!doctype html>
@@ -3601,6 +3829,7 @@ def ruta_cita_accion():
     cita_id_raw = (request.form.get("cita_id") or "").strip()
     accion = (request.form.get("accion") or "").strip()
     origen = (request.form.get("origen") or "").strip()
+    return_url = (request.form.get("return_url") or "").strip()
 
     if not tenant_id_raw.isdigit() or not cita_id_raw.isdigit():
         return redirect(url_for("multi_bp.ruta_acceso_por_nombre_y_clave"))
@@ -3619,6 +3848,8 @@ def ruta_cita_accion():
         actualizar_estado_cita_crm(tenant_id, cita_id, accion)
 
     if origen == "negocio" or (es_dueno_nicho and not es_admin):
+        if return_url.startswith("/negocio"):
+            return redirect(return_url)
         return redirect(url_for("multi_bp.ruta_acceso_por_nombre_y_clave"))
     return redirect(url_for("multi_bp.ruta_panel_demo"))
 
