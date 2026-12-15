@@ -39,7 +39,7 @@ def create_app():
     app.register_blueprint(main)
 
     # 🔥 NUEVO BLUEPRINT MULTI-NICHO (CRM + BI + CALENDARIO + CONJUNTOS/SALONES)
-    from automatizacion_multi import multi_bp, inicializar_esquema_multi
+    from automatizacion_multi_2 import multi_bp, inicializar_esquema_multi
     with app.app_context():
         try:
             inicializar_esquema_multi()
