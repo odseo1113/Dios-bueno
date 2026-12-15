@@ -14,19 +14,15 @@ def create_app():
 
     print("🔥 APP IMPORTADA DESDE:", __file__)
 
-    # 🔐 CLAVE SEGURA (usa variable de entorno en producción)
     app.secret_key = os.getenv("SECRET_KEY", "dev_super_secret_key")
 
-    # 🔥 CONFIG COOKIES (PRODUCCIÓN)
-    app.config["SESSION_COOKIE_SECURE"] = True  # en HTTPS funciona bien
+    app.config["SESSION_COOKIE_SECURE"] = True
     app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 
-    # 🔥 IMPORTANTE (evita errores con proxies como Render / Railway)
     app.config["PREFERRED_URL_SCHEME"] = "https"
     if ProxyFix is not None:
         app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1, x_prefix=1)
 
-    # 🔥 Inicializar DB (tablas + columnas/índices multinegocio + pool Twilio + citas)
     with app.app_context():
         try:
             init_db()
@@ -34,12 +30,11 @@ def create_app():
         except Exception as e:
             print("❌ ERROR init_db:", e)
 
-    # 🔥 BLUEPRINT PRINCIPAL EXISTENTE
     from .routes import main
     app.register_blueprint(main)
 
-    # 🔥 NUEVO BLUEPRINT MULTI-NICHO (CRM + BI + CALENDARIO + CONJUNTOS/SALONES)
-    from automatizacion_multi_2 import multi_bp, inicializar_esquema_multi
+    # 🔥 BLUEPRINT MULTI-NICHO desde el módulo ya existente en app/
+    from .automatizacion_multi import multi_bp, inicializar_esquema_multi
     with app.app_context():
         try:
             inicializar_esquema_multi()
@@ -48,7 +43,6 @@ def create_app():
             print("⚠️ Aviso esquema multi-nicho:", e)
     app.register_blueprint(multi_bp)
 
-    # 🔥 DEBUG CLAVE
     print("🔥 RUTAS REGISTRADAS:")
     print(app.url_map)
 
