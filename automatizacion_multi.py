@@ -322,6 +322,12 @@ def _es_nicho_salon(tnombre: str, tnicho: str) -> bool:
     )
 
 
+def _ocultar_pqrs_por_nicho(tenant: dict) -> bool:
+    nombre_t = (tenant or {}).get("nombre", "")
+    nicho_t = (tenant or {}).get("tipo_nicho", "")
+    return _es_nicho_canino(nombre_t, nicho_t) or _es_nicho_salon(nombre_t, nicho_t)
+
+
 def _huella_clave(codigo_acceso: str) -> str:
     return hashlib.sha256((codigo_acceso or "").encode("utf-8")).hexdigest()[:16]
 
@@ -818,6 +824,13 @@ def inicializar_esquema_multi():
                         creado_en TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
                     );
                 """)
+                for ddl_pqrs in [
+                    "ALTER TABLE pqrs_casos ADD COLUMN IF NOT EXISTS numero_radicado VARCHAR(40);",
+                    "ALTER TABLE pqrs_casos ADD COLUMN IF NOT EXISTS tiempo_respuesta_estimado VARCHAR(80) NOT NULL DEFAULT '24 a 48 horas hábiles';",
+                    "ALTER TABLE pqrs_casos ADD COLUMN IF NOT EXISTS respuesta_negocio TEXT;",
+                    "ALTER TABLE pqrs_casos ADD COLUMN IF NOT EXISTS cerrado_en TIMESTAMP;",
+                ]:
+                    cur.execute(ddl_pqrs)
 
                 cur.execute("SELECT COUNT(*) FROM tenants;")
                 if cur.fetchone()[0] == 0:
@@ -924,7 +937,6 @@ def crear_nicho_independiente(
                         "UPDATE profesionales SET dias_descanso = %s WHERE tenant_id = %s;",
                         (dias_str, nuevo_id),
                     )
-
                 return {
                     "id": nuevo_id,
                     "nombre": nombre.strip(),
@@ -1333,7 +1345,6 @@ def obtener_horas_disponibles(
         (tenant_id,),
     )
     rows_prof = cur.fetchall()
-
     profesionales_cfg = []
     if rows_prof:
         for pid, pnom, h_ap, h_ci, paso_p, d_desc in rows_prof:
@@ -1643,6 +1654,120 @@ def actualizar_servicio_nicho(
         conn.close()
 
 
+def eliminar_servicio_nicho(tenant_id: int, servicio_id: int) -> tuple[bool, str]:
+    conn = get_db_connection()
+    try:
+        with conn:
+            with conn.cursor() as cur:
+                cond_srv = _condicion_cuenta(cur, "servicios")
+                p_srv = _params_cuenta(cur, "servicios", int(tenant_id))
+                cur.execute(
+                    f"""
+                    SELECT nombre
+                    FROM servicios
+                    WHERE id = %s AND {cond_srv};
+                    """,
+                    (int(servicio_id),) + p_srv,
+                )
+                row_srv = cur.fetchone()
+                if not row_srv:
+                    return False, "No se encontró el servicio en este negocio."
+                nombre_srv = row_srv[0]
+
+                cond_citas = _condicion_cuenta(cur, "citas")
+                p_citas = _params_cuenta(cur, "citas", int(tenant_id))
+                patron_like = f"%{nombre_srv}%"
+                cur.execute(
+                    f"""
+                    SELECT COUNT(*)
+                    FROM citas
+                    WHERE {cond_citas}
+                      AND (
+                          LOWER(COALESCE(servicio_nombre, servicio, '')) = LOWER(%s)
+                          OR LOWER(COALESCE(servicio_nombre, servicio, '')) LIKE LOWER(%s)
+                      );
+                    """,
+                    p_citas + (nombre_srv, patron_like),
+                )
+                citas_asociadas = int(cur.fetchone()[0] or 0)
+                if citas_asociadas > 0:
+                    return (
+                        False,
+                        f"No se puede eliminar '{nombre_srv}' porque tiene {citas_asociadas} cita(s) registrada(s). Desmárcalo como Activo para ocultarlo.",
+                    )
+
+                cur.execute(
+                    f"""
+                    DELETE FROM servicios
+                    WHERE id = %s AND {cond_srv};
+                    """,
+                    (int(servicio_id),) + p_srv,
+                )
+                if cur.rowcount > 0:
+                    return True, f"Servicio '{nombre_srv}' eliminado."
+                return False, "No se pudo eliminar el servicio."
+    finally:
+        conn.close()
+
+
+def actualizar_pqrs_negocio(
+    tenant_id: int,
+    pqrs_id: int,
+    respuesta_negocio: str,
+    cerrar: bool = False,
+) -> tuple[bool, str]:
+    resp_limpia = (respuesta_negocio or "").strip()
+    conn = get_db_connection()
+    try:
+        with conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT id, COALESCE(numero_radicado, ''), estado, COALESCE(respuesta_negocio, '')
+                    FROM pqrs_casos
+                    WHERE id = %s AND tenant_id = %s;
+                    """,
+                    (int(pqrs_id), int(tenant_id)),
+                )
+                row = cur.fetchone()
+                if not row:
+                    return False, "No se encontró el radicado en este negocio."
+
+                rad_codigo = row[1] or f"RAD-{row[0]}"
+                resp_final = resp_limpia if resp_limpia else row[3]
+
+                if cerrar:
+                    if not resp_final:
+                        return False, f"Escribe una respuesta antes de cerrar el radicado {rad_codigo}."
+                    cur.execute(
+                        """
+                        UPDATE pqrs_casos
+                        SET numero_radicado = COALESCE(NULLIF(numero_radicado, ''), %s),
+                            respuesta_negocio = %s,
+                            estado = 'cerrado',
+                            cerrado_en = COALESCE(cerrado_en, CURRENT_TIMESTAMP)
+                        WHERE id = %s AND tenant_id = %s;
+                        """,
+                        (rad_codigo, resp_final, int(pqrs_id), int(tenant_id)),
+                    )
+                    return True, f"Radicado {rad_codigo} cerrado con respuesta visible para el cliente."
+
+                nuevo_estado = "respondido" if resp_final else "abierto"
+                cur.execute(
+                    """
+                    UPDATE pqrs_casos
+                    SET numero_radicado = COALESCE(NULLIF(numero_radicado, ''), %s),
+                        respuesta_negocio = %s,
+                        estado = %s
+                    WHERE id = %s AND tenant_id = %s;
+                    """,
+                    (rad_codigo, resp_final, nuevo_estado, int(pqrs_id), int(tenant_id)),
+                )
+                return True, f"Respuesta guardada para {rad_codigo} (estado: {nuevo_estado})."
+    finally:
+        conn.close()
+
+
 def _menu_principal_texto(tenant: dict, nombre_cliente: str = "") -> str:
     nicho = (tenant.get("tipo_nicho") or "").lower()
     nombre = (tenant.get("nombre") or "")
@@ -1940,21 +2065,29 @@ def _generar_respuesta_bot(cur, tenant: dict, telefono: str, texto: str, cmd: st
 
     if paso == "esperando_desc_pqrs":
         unidad = datos.get("unidad", "General")
+        sla_estimado = "24 a 48 horas hábiles"
         cur.execute(
             """
-            INSERT INTO pqrs_casos (tenant_id, telefono, unidad, descripcion, estado)
-            VALUES (%s, %s, %s, %s, 'abierto')
+            INSERT INTO pqrs_casos (tenant_id, telefono, unidad, descripcion, estado, tiempo_respuesta_estimado)
+            VALUES (%s, %s, %s, %s, 'abierto', %s)
             RETURNING id;
             """,
-            (tenant_id, telefono, unidad, texto),
+            (tenant_id, telefono, unidad, texto, sla_estimado),
         )
         radicado_id = cur.fetchone()[0]
+        radicado_cod = f"RAD-{radicado_id}"
+        cur.execute(
+            "UPDATE pqrs_casos SET numero_radicado = %s WHERE id = %s;",
+            (radicado_cod, radicado_id),
+        )
         _guardar_sesion(cur, telefono, tenant_id, "menu", {})
         return (
             f"✅ *Solicitud radicada con éxito*\n"
-            f"• *Radicado:* RAD-{radicado_id}\n"
+            f"• *Número de radicado:* {radicado_cod}\n"
             f"• *Referencia:* {unidad}\n"
-            f"• *Estado:* Abierto"
+            f"• *Estado:* Abierto\n"
+            f"• *Tiempo estimado de respuesta:* {sla_estimado}\n\n"
+            "Escribe *4* en el menú para consultar el estado y la respuesta cuando esté lista."
         )
 
     _guardar_sesion(cur, telefono, tenant_id, "menu", {})
@@ -2110,7 +2243,6 @@ def procesar_mensaje_whatsapp(
 ) -> str:
     texto = (cuerpo_mensaje or "").strip()
     cmd = texto.lower()
-
     inicializar_esquema_multi()
     conn = get_db_connection()
     try:
@@ -2178,7 +2310,13 @@ def _ver_citas_activas(cur, telefono: str, tenant_id: int) -> str:
 def _ver_pqrs(cur, telefono: str, tenant_id: int) -> str:
     cur.execute(
         """
-        SELECT id, unidad, descripcion, estado
+        SELECT id,
+               COALESCE(NULLIF(numero_radicado, ''), 'RAD-' || id::text),
+               unidad,
+               descripcion,
+               estado,
+               COALESCE(tiempo_respuesta_estimado, '24 a 48 horas hábiles'),
+               COALESCE(respuesta_negocio, '')
         FROM pqrs_casos
         WHERE tenant_id = %s AND telefono = %s
         ORDER BY id DESC
@@ -2190,9 +2328,18 @@ def _ver_pqrs(cur, telefono: str, tenant_id: int) -> str:
     if not rows:
         return "No tienes solicitudes radicadas todavía. Escribe *MENU* para volver."
     lineas = ["📋 *Tus solicitudes recientes:*\n"]
-    for pid, uni, desc, est in rows:
-        lineas.append(f"• *RAD-{pid}* ({uni}) — Estado: *{est}* | {desc[:45]}")
-    return "\n".join(lineas)
+    for _, rad_cod, uni, desc, est, sla, resp_neg in rows:
+        linea = (
+            f"• *{rad_cod}* ({uni}) — Estado: *{est}*\n"
+            f"  Motivo: {desc[:60]}\n"
+            f"  Tiempo estimado de respuesta: {sla}"
+        )
+        if resp_neg.strip():
+            linea += f"\n  💬 *Respuesta del negocio:* {resp_neg}"
+        else:
+            linea += "\n  💬 *Respuesta:* Pendiente de respuesta"
+        lineas.append(linea)
+    return "\n\n".join(lineas)
 
 
 def _cancelar_ultima_cita(cur, telefono: str, tenant_id: int) -> str:
@@ -2277,7 +2424,16 @@ def obtener_pqrs_panel(tenant_id: int):
         with conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT id, telefono, unidad, descripcion, estado, creado_en
+                SELECT id,
+                       COALESCE(NULLIF(numero_radicado, ''), 'RAD-' || id::text),
+                       telefono,
+                       unidad,
+                       descripcion,
+                       estado,
+                       COALESCE(tiempo_respuesta_estimado, '24 a 48 horas hábiles'),
+                       COALESCE(respuesta_negocio, ''),
+                       creado_en,
+                       cerrado_en
                 FROM pqrs_casos
                 WHERE tenant_id = %s
                 ORDER BY id DESC
@@ -2288,11 +2444,15 @@ def obtener_pqrs_panel(tenant_id: int):
             return [
                 {
                     "id": r[0],
-                    "telefono": r[1],
-                    "unidad": r[2],
-                    "descripcion": r[3],
-                    "estado": r[4],
-                    "fecha": r[5].strftime("%Y-%m-%d %H:%M") if r[5] else "",
+                    "radicado": r[1],
+                    "telefono": r[2],
+                    "unidad": r[3],
+                    "descripcion": r[4],
+                    "estado": r[5],
+                    "tiempo_estimado": r[6],
+                    "respuesta_negocio": r[7],
+                    "fecha": r[8].strftime("%Y-%m-%d %H:%M") if r[8] else "",
+                    "cerrado_en": r[9].strftime("%Y-%m-%d %H:%M") if r[9] else "",
                 }
                 for r in cur.fetchall()
             ]
@@ -2534,6 +2694,7 @@ def _renderizar_crm_nicho(
         url_for("multi_bp.ruta_panel_demo") if modo_demo_selector else url_for("multi_bp.ruta_acceso_por_nombre_y_clave")
     )
     modo_rec_actual = tenant.get("modo_recordatorio") or "24h"
+    ocultar_pqrs = _ocultar_pqrs_por_nicho(tenant)
 
     html = """
     <!doctype html>
@@ -2770,32 +2931,69 @@ def _renderizar_crm_nicho(
           </div>
         </section>
 
+        {% if not ocultar_pqrs %}
         <section class="bg-white rounded-2xl shadow-sm border border-slate-200/80 overflow-hidden">
           <div class="px-5 py-4 border-b border-slate-100">
             <h2 class="font-bold text-slate-800">📝 Solicitudes y Radicados (PQRS)</h2>
           </div>
           <div class="divide-y divide-slate-100">
             {% for p in pqrs_lista %}
-            <div class="p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
-              <div>
-                <span class="text-xs font-bold text-indigo-600">RAD-{{ p.id }}</span> ·
-                <span class="text-xs font-semibold text-slate-700">{{ p.unidad }}</span>
-                <p class="text-sm text-slate-700 mt-0.5">{{ p.descripcion }}</p>
-                <p class="text-xs text-slate-400 mt-0.5">{{ p.fecha }} · {{ p.telefono }}</p>
+            <div class="p-4 flex flex-col gap-3">
+              <div class="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-2">
+                <div class="space-y-1">
+                  <div class="flex flex-wrap items-center gap-2">
+                    <span class="text-xs font-bold text-indigo-600">{{ p.radicado }}</span>
+                    <span class="text-xs font-semibold text-slate-700">· {{ p.unidad }}</span>
+                    <span class="text-xs px-2 py-0.5 rounded-full bg-amber-50 text-amber-800 font-medium">
+                      ⏱ Respuesta estimada: {{ p.tiempo_estimado }}
+                    </span>
+                  </div>
+                  <p class="text-sm text-slate-800">{{ p.descripcion }}</p>
+                  <p class="text-xs text-slate-400">
+                    {{ p.fecha }} · {{ p.telefono }}
+                    {% if p.cerrado_en %} · Cerrado: {{ p.cerrado_en }}{% endif %}
+                  </p>
+                  {% if p.respuesta_negocio %}
+                  <p class="text-xs bg-emerald-50 border border-emerald-200 text-emerald-900 rounded-xl px-3 py-2 mt-1">
+                    <span class="font-semibold">Respuesta enviada al cliente:</span> {{ p.respuesta_negocio }}
+                  </p>
+                  {% endif %}
+                </div>
+                <span class="self-start text-xs px-2.5 py-1 rounded-full {% if p.estado == 'cerrado' %}bg-slate-200 text-slate-700{% elif p.estado == 'respondido' %}bg-emerald-100 text-emerald-800{% else %}bg-indigo-50 text-indigo-700{% endif %} font-semibold uppercase">
+                  {{ p.estado }}
+                </span>
               </div>
-              <span class="self-start sm:self-center text-xs px-2.5 py-1 rounded-full bg-indigo-50 text-indigo-700 font-semibold uppercase">{{ p.estado }}</span>
+
+              {% if not modo_demo_selector and p.estado != 'cerrado' %}
+              <form action="/negocio/pqrs" method="POST" class="flex flex-col sm:flex-row gap-2">
+                <input type="hidden" name="tenant_id" value="{{ tenant.id }}">
+                <input type="hidden" name="pqrs_id" value="{{ p.id }}">
+                <input type="text" name="respuesta_negocio" value="{{ p.respuesta_negocio }}"
+                  placeholder="Escribe la respuesta para el cliente (visible al consultar su radicado)..."
+                  class="flex-1 bg-white border border-slate-300 rounded-xl px-3 py-1.5 text-xs text-slate-900">
+                <button type="submit" name="accion_pqrs" value="responder"
+                  class="bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold px-3.5 py-1.5 rounded-xl transition shrink-0">
+                  Guardar respuesta
+                </button>
+                <button type="submit" name="accion_pqrs" value="cerrar"
+                  class="bg-slate-900 hover:bg-emerald-700 text-white text-xs font-semibold px-3.5 py-1.5 rounded-xl transition shrink-0">
+                  Cerrar radicado
+                </button>
+              </form>
+              {% endif %}
             </div>
             {% else %}
             <div class="p-6 text-center text-sm text-slate-400">No hay solicitudes radicadas en esta cuenta todavía.</div>
             {% endfor %}
           </div>
         </section>
+        {% endif %}
 
         {% if not modo_demo_selector %}
         <section class="bg-white rounded-2xl p-5 shadow-sm border border-slate-200/80 space-y-5">
           <div>
             <h2 class="font-bold text-slate-800 text-sm">✂️ Servicios, Precios y Duraciones</h2>
-            <p class="text-xs text-slate-500">Agrega servicios o ajusta precios y minutos de atención solo para {{ tenant.nombre }}.</p>
+            <p class="text-xs text-slate-500">Agrega, edita o elimina servicios, precios y minutos de atención solo para {{ tenant.nombre }}.</p>
           </div>
 
           <form action="/negocio/servicios" method="POST" class="grid grid-cols-1 sm:grid-cols-4 gap-3 items-end pb-4 border-b border-slate-100">
@@ -2825,32 +3023,44 @@ def _renderizar_crm_nicho(
 
           <div class="space-y-2.5">
             {% for srv in datos.servicios %}
-            <form action="/negocio/servicios" method="POST" class="grid grid-cols-1 md:grid-cols-12 gap-2 items-center bg-slate-50 border border-slate-200/80 rounded-xl p-3">
-              <input type="hidden" name="tenant_id" value="{{ tenant.id }}">
-              <input type="hidden" name="accion_srv" value="actualizar">
-              <input type="hidden" name="servicio_id" value="{{ srv.id }}">
-              <div class="md:col-span-5">
-                <input type="text" name="nombre" value="{{ srv.nombre }}" required
-                  class="w-full bg-white border border-slate-300 rounded-lg px-2.5 py-1.5 text-xs font-semibold text-slate-900">
-              </div>
-              <div class="md:col-span-2">
-                <input type="number" name="duracion_min" value="{{ srv.duracion_min }}" min="5" step="5" required
-                  class="w-full bg-white border border-slate-300 rounded-lg px-2.5 py-1.5 text-xs text-slate-900">
-              </div>
-              <div class="md:col-span-2">
-                <input type="number" name="precio" value="{{ srv.precio|int }}" min="0" step="1000" required
-                  class="w-full bg-white border border-slate-300 rounded-lg px-2.5 py-1.5 text-xs text-slate-900">
-              </div>
-              <div class="md:col-span-1 flex items-center gap-1">
-                <input type="checkbox" name="activo" value="1" {% if srv.activo %}checked{% endif %} class="rounded">
-                <span class="text-xs text-slate-600">Activo</span>
-              </div>
-              <div class="md:col-span-2 flex justify-end">
-                <button type="submit" class="w-full bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold px-3 py-1.5 rounded-lg transition">
+            <div class="grid grid-cols-1 md:grid-cols-12 gap-2 items-center bg-slate-50 border border-slate-200/80 rounded-xl p-3">
+              <form action="/negocio/servicios" method="POST" class="md:col-span-10 grid grid-cols-1 md:grid-cols-10 gap-2 items-center">
+                <input type="hidden" name="tenant_id" value="{{ tenant.id }}">
+                <input type="hidden" name="accion_srv" value="actualizar">
+                <input type="hidden" name="servicio_id" value="{{ srv.id }}">
+                <div class="md:col-span-5">
+                  <input type="text" name="nombre" value="{{ srv.nombre }}" required
+                    class="w-full bg-white border border-slate-300 rounded-lg px-2.5 py-1.5 text-xs font-semibold text-slate-900">
+                </div>
+                <div class="md:col-span-2">
+                  <input type="number" name="duracion_min" value="{{ srv.duracion_min }}" min="5" step="5" required
+                    class="w-full bg-white border border-slate-300 rounded-lg px-2.5 py-1.5 text-xs text-slate-900">
+                </div>
+                <div class="md:col-span-2">
+                  <input type="number" name="precio" value="{{ srv.precio|int }}" min="0" step="1000" required
+                    class="w-full bg-white border border-slate-300 rounded-lg px-2.5 py-1.5 text-xs text-slate-900">
+                </div>
+                <div class="md:col-span-1 flex items-center gap-1">
+                  <input type="checkbox" name="activo" value="1" {% if srv.activo %}checked{% endif %} class="rounded">
+                  <span class="text-xs text-slate-600">Activo</span>
+                </div>
+              </form>
+              <div class="md:col-span-2 flex items-center justify-end gap-1.5">
+                <button type="button" onclick="this.closest('.grid').querySelector('form').submit()"
+                  class="flex-1 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold px-2.5 py-1.5 rounded-lg transition">
                   Guardar
                 </button>
+                <form action="/negocio/servicios" method="POST" onsubmit="return confirm('¿Eliminar este servicio?');">
+                  <input type="hidden" name="tenant_id" value="{{ tenant.id }}">
+                  <input type="hidden" name="accion_srv" value="eliminar">
+                  <input type="hidden" name="servicio_id" value="{{ srv.id }}">
+                  <button type="submit"
+                    class="bg-rose-100 hover:bg-rose-600 hover:text-white text-rose-700 text-xs font-semibold px-2.5 py-1.5 rounded-lg transition">
+                    Eliminar
+                  </button>
+                </form>
               </div>
-            </form>
+            </div>
             {% else %}
             <p class="text-xs text-slate-400">No hay servicios registrados en este negocio.</p>
             {% endfor %}
@@ -3002,6 +3212,7 @@ def _renderizar_crm_nicho(
                 url_actualizar=url_actualizar,
                 modos_rec=MODOS_RECORDATORIO_VALIDOS,
                 modo_rec_actual=modo_rec_actual,
+                ocultar_pqrs=ocultar_pqrs,
             )
         )
     )
@@ -3151,8 +3362,54 @@ def ruta_servicios_negocio():
                 precio_val,
                 activo=activo_val,
             )
+    elif accion_srv == "eliminar":
+        srv_id_raw = (request.form.get("servicio_id") or "").strip()
+        if not srv_id_raw.isdigit():
+            ok, msg = False, "Servicio inválido."
+        else:
+            ok, msg = eliminar_servicio_nicho(nicho_actual["id"], int(srv_id_raw))
     else:
         ok, msg = False, "Acción de servicio no válida."
+
+    nicho_actual = obtener_nicho_por_id(nicho_actual["id"]) or nicho_actual
+    datos = obtener_datos_panel(nicho_actual["id"])
+    bi = obtener_analitica_bi(nicho_actual["id"])
+    pqrs_lista = obtener_pqrs_panel(nicho_actual["id"])
+    return _renderizar_crm_nicho(
+        nicho_actual,
+        datos,
+        bi,
+        pqrs_lista,
+        modo_demo_selector=False,
+        msg_clave_ok=msg if ok else None,
+        msg_clave_err=None if ok else msg,
+    )
+
+
+@multi_bp.route("/negocio/pqrs", methods=["POST"])
+def ruta_pqrs_negocio():
+    inicializar_esquema_multi()
+    nicho_actual = _obtener_nicho_autenticado_actual()
+    if not nicho_actual:
+        return redirect(url_for("multi_bp.ruta_acceso_por_nombre_y_clave"))
+
+    tenant_id_raw = (request.form.get("tenant_id") or "").strip()
+    if tenant_id_raw and tenant_id_raw.isdigit() and int(tenant_id_raw) != int(nicho_actual["id"]):
+        return redirect(url_for("multi_bp.ruta_acceso_por_nombre_y_clave"))
+
+    pqrs_id_raw = (request.form.get("pqrs_id") or "").strip()
+    accion_pqrs = (request.form.get("accion_pqrs") or "responder").strip()
+    respuesta_txt = (request.form.get("respuesta_negocio") or "").strip()
+
+    if not pqrs_id_raw.isdigit():
+        ok, msg = False, "Radicado inválido."
+    else:
+        ok, msg = actualizar_pqrs_negocio(
+            nicho_actual["id"],
+            int(pqrs_id_raw),
+            respuesta_txt,
+            cerrar=(accion_pqrs == "cerrar"),
+        )
 
     nicho_actual = obtener_nicho_por_id(nicho_actual["id"]) or nicho_actual
     datos = obtener_datos_panel(nicho_actual["id"])
@@ -3425,6 +3682,13 @@ def ruta_negocio_independiente(slug: str):
     return _sin_cache(make_response(render_template_string(login_html, nicho=nicho, error_msg=error_msg)))
 
 
+@multi_bp.route("/admin/logout", methods=["GET", "POST"])
+def ruta_logout_admin():
+    resp = _sin_cache(redirect("/admin"))
+    _borrar_cookie_segura(resp, "admin_session")
+    return resp
+
+
 @multi_bp.route("/admin", methods=["GET", "POST"])
 def ruta_admin_ventas():
     inicializar_esquema_multi()
@@ -3617,6 +3881,7 @@ def ruta_admin_ventas():
             <a href="/cron/recordatorios?key={{ admin_key }}" class="text-xs bg-sky-500/20 text-sky-300 border border-sky-400/30 hover:bg-sky-500/30 px-3 py-1.5 rounded-xl transition">▶ Probar envío recordatorios</a>
             <a href="/negocio" class="text-xs bg-emerald-500/20 text-emerald-300 border border-emerald-400/30 hover:bg-emerald-500/30 px-3 py-1.5 rounded-xl transition">Ingreso /negocio</a>
             <a href="/panel-demo" class="text-xs bg-white/10 hover:bg-white/20 px-3 py-1.5 rounded-xl transition">Ver /panel-demo</a>
+            <a href="/admin/logout" class="text-xs bg-rose-600 hover:bg-rose-700 text-white px-3 py-1.5 rounded-xl font-semibold transition">Cerrar sesión</a>
           </div>
         </div>
       </header>
