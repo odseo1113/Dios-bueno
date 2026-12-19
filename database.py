@@ -23,10 +23,6 @@ def _inferir_tipo_negocio(nombre):
         return "conjunto"
     if any(p in texto for p in ["canina", "perro", "mascota", "dog", "pet"]):
         return "canina"
-    if any(p in texto for p in ["odont", "dental", "ortodoncia", "clinica", "clínica"]):
-        return "odontologia"
-    if any(p in texto for p in ["hotel", "hostal", "posada", "hospedaje"]):
-        return "hotel"
     return "salon"
 
 
@@ -93,8 +89,6 @@ def init_db():
                 nombre TEXT,
                 tipo TEXT,
                 whatsapp_number TEXT,
-                tiene_multiples_profesionales BOOLEAN NOT NULL DEFAULT FALSE,
-                modo_asignacion VARCHAR(30) NOT NULL DEFAULT 'ninguno',
                 creado TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
@@ -103,8 +97,6 @@ def init_db():
             ("nombre", "TEXT"),
             ("tipo", "TEXT"),
             ("whatsapp_number", "TEXT"),
-            ("tiene_multiples_profesionales", "BOOLEAN NOT NULL DEFAULT FALSE"),
-            ("modo_asignacion", "VARCHAR(30) NOT NULL DEFAULT 'ninguno'"),
             ("creado", "TIMESTAMP DEFAULT CURRENT_TIMESTAMP"),
         ]:
             cursor.execute(f"ALTER TABLE businesses ADD COLUMN IF NOT EXISTS {col} {ddl}")
@@ -258,19 +250,6 @@ def init_db():
         """)
 
         cursor.execute("""
-            CREATE TABLE IF NOT EXISTS profesionales (
-                id SERIAL PRIMARY KEY,
-                business_id INTEGER NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
-                nombre VARCHAR(120) NOT NULL,
-                especialidad_o_area VARCHAR(100),
-                activo BOOLEAN NOT NULL DEFAULT TRUE,
-                ultima_asignacion TIMESTAMP DEFAULT NULL,
-                creado TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )
-        """)
-        _asegurar_id_serial(cursor, "profesionales")
-
-        cursor.execute("""
             CREATE TABLE IF NOT EXISTS citas (
                 id SERIAL PRIMARY KEY,
                 cliente TEXT NOT NULL,
@@ -280,7 +259,6 @@ def init_db():
                 fecha TEXT NOT NULL,
                 estado TEXT DEFAULT 'pendiente',
                 business_id INTEGER REFERENCES businesses(id) ON DELETE CASCADE,
-                profesional_id INTEGER REFERENCES profesionales(id) ON DELETE SET NULL,
                 creado TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
@@ -291,7 +269,6 @@ def init_db():
             ("precio", "NUMERIC(12, 2) DEFAULT 0"),
             ("estado", "TEXT DEFAULT 'pendiente'"),
             ("business_id", "INTEGER"),
-            ("profesional_id", "INTEGER REFERENCES profesionales(id) ON DELETE SET NULL"),
             ("creado", "TIMESTAMP DEFAULT CURRENT_TIMESTAMP"),
         ]:
             cursor.execute(f"ALTER TABLE citas ADD COLUMN IF NOT EXISTS {col} {ddl}")
@@ -317,14 +294,6 @@ def init_db():
             cursor.execute(f"ALTER TABLE servicios ADD COLUMN IF NOT EXISTS {col} {ddl}")
         _asegurar_id_serial(cursor, "servicios")
 
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS profesional_servicios (
-                profesional_id INTEGER NOT NULL REFERENCES profesionales(id) ON DELETE CASCADE,
-                servicio_id INTEGER NOT NULL REFERENCES servicios(id) ON DELETE CASCADE,
-                PRIMARY KEY (profesional_id, servicio_id)
-            )
-        """)
-
         cols = _obtener_columnas_tabla(cursor, "businesses")
         campos_base = ["id"]
         valores_base = [1]
@@ -333,8 +302,6 @@ def init_db():
             ("nombre", "Negocio Principal"),
             ("tipo", "general"),
             ("whatsapp_number", "573229252177"),
-            ("tiene_multiples_profesionales", False),
-            ("modo_asignacion", "ninguno"),
         ]:
             if c in cols:
                 campos_base.append(c)
@@ -367,12 +334,6 @@ def init_db():
                     WHEN LOWER(COALESCE(tipo, '') || ' ' || COALESCE(name, '') || ' ' || COALESCE(nombre, ''))
                          ~ '(canina|perro|mascota|dog|pet)'
                         THEN 'canina'
-                    WHEN LOWER(COALESCE(tipo, '') || ' ' || COALESCE(name, '') || ' ' || COALESCE(nombre, ''))
-                         ~ '(odont|dental|ortodoncia|clinica|clínica)'
-                        THEN 'odontologia'
-                    WHEN LOWER(COALESCE(tipo, '') || ' ' || COALESCE(name, '') || ' ' || COALESCE(nombre, ''))
-                         ~ '(hotel|hostal|posada|hospedaje)'
-                        THEN 'hotel'
                     ELSE 'salon'
                 END,
                 (id = 1)
@@ -402,104 +363,6 @@ def init_db():
     except Exception as e:
         conn.rollback()
         print(f"❌ Error inicializando DB: {e}")
-    finally:
-        cursor.close()
-        conn.close()
-
-
-def obtener_config_equipo(business_id):
-    conn = conectar()
-    cursor = conn.cursor()
-    try:
-        cursor.execute("""
-            SELECT COALESCE(tiene_multiples_profesionales, FALSE),
-                   COALESCE(modo_asignacion, 'ninguno')
-            FROM businesses
-            WHERE id = %s
-        """, (business_id,))
-        row = cursor.fetchone()
-        if not row:
-            return False, "ninguno"
-        tiene_multiples = bool(row[0])
-        modo = row[1] if tiene_multiples else "ninguno"
-        return tiene_multiples, modo
-    finally:
-        cursor.close()
-        conn.close()
-
-
-def configurar_equipo_negocio(business_id, tiene_multiples, modo_asignacion="seleccion_cliente"):
-    tiene_multiples = bool(tiene_multiples)
-    modo_final = "ninguno" if not tiene_multiples else modo_asignacion
-    conn = conectar()
-    cursor = conn.cursor()
-    try:
-        cursor.execute("""
-            UPDATE businesses
-            SET tiene_multiples_profesionales = %s,
-                modo_asignacion = %s
-            WHERE id = %s
-        """, (tiene_multiples, modo_final, business_id))
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        cursor.close()
-        conn.close()
-
-
-def listar_profesionales(business_id, servicio_id=None, solo_activos=True):
-    conn = conectar()
-    cursor = conn.cursor()
-    try:
-        sql = """
-            SELECT p.id, p.nombre, p.especialidad_o_area, p.activo, p.ultima_asignacion
-            FROM profesionales p
-        """
-        joins = []
-        wheres = ["p.business_id = %s"]
-        params = [business_id]
-
-        if servicio_id is not None:
-            joins.append("JOIN profesional_servicios ps ON ps.profesional_id = p.id")
-            wheres.append("ps.servicio_id = %s")
-            params.append(servicio_id)
-
-        if solo_activos:
-            wheres.append("p.activo = TRUE")
-
-        if joins:
-            sql += " " + " ".join(joins)
-        sql += " WHERE " + " AND ".join(wheres)
-        sql += " ORDER BY p.id ASC"
-
-        cursor.execute(sql, tuple(params))
-        return cursor.fetchall()
-    finally:
-        cursor.close()
-        conn.close()
-
-
-def agregar_profesional(business_id, nombre, especialidad_o_area=None):
-    conn = conectar()
-    cursor = conn.cursor()
-    try:
-        cursor.execute("""
-            INSERT INTO profesionales (business_id, nombre, especialidad_o_area, activo)
-            VALUES (%s, %s, %s, TRUE)
-            RETURNING id
-        """, (
-            business_id,
-            nombre.strip(),
-            especialidad_o_area.strip() if especialidad_o_area else None,
-        ))
-        prof_id = cursor.fetchone()[0]
-        conn.commit()
-        return prof_id
-    except Exception:
-        conn.rollback()
-        raise
     finally:
         cursor.close()
         conn.close()
@@ -537,11 +400,9 @@ def obtener_numero_disponible():
         conn.close()
 
 
-def crear_negocio(nombre, whatsapp_number, tiene_multiples_profesionales=False, modo_asignacion="ninguno"):
+def crear_negocio(nombre, whatsapp_number):
     whatsapp_number = normalizar_numero(whatsapp_number)
     tipo_inferido = _inferir_tipo_negocio(nombre)
-    tiene_multiples = bool(tiene_multiples_profesionales)
-    modo_final = "ninguno" if not tiene_multiples else modo_asignacion
     conn = conectar()
     cursor = conn.cursor()
     try:
@@ -554,8 +415,6 @@ def crear_negocio(nombre, whatsapp_number, tiene_multiples_profesionales=False, 
             ("nombre", nombre),
             ("tipo", tipo_inferido),
             ("whatsapp_number", whatsapp_number),
-            ("tiene_multiples_profesionales", tiene_multiples),
-            ("modo_asignacion", modo_final),
         ]:
             if c in cols:
                 campos.append(c)
@@ -990,22 +849,16 @@ def limpiar_estado(cliente, business_id=1):
         conn.close()
 
 
-def guardar_cita(cliente, negocio, fecha, business_id=1, servicio=None, precio=0, estado="pendiente", profesional_id=None):
+def guardar_cita(cliente, negocio, fecha, business_id=1, servicio=None, precio=0, estado="pendiente"):
     cliente = normalizar_numero(cliente) or (cliente or "Cliente")
     negocio = normalizar_numero(negocio)
     conn = conectar()
     cursor = conn.cursor()
     try:
         cursor.execute("""
-            INSERT INTO citas (cliente, negocio, servicio, precio, fecha, estado, business_id, profesional_id, creado)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP)
-        """, (cliente, negocio, servicio, float(precio or 0), fecha, estado, business_id, profesional_id))
-        if profesional_id is not None:
-            cursor.execute("""
-                UPDATE profesionales
-                SET ultima_asignacion = CURRENT_TIMESTAMP
-                WHERE id = %s AND business_id = %s
-            """, (profesional_id, business_id))
+            INSERT INTO citas (cliente, negocio, servicio, precio, fecha, estado, business_id, creado)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP)
+        """, (cliente, negocio, servicio, float(precio or 0), fecha, estado, business_id))
         conn.commit()
     except Exception:
         conn.rollback()
@@ -1038,24 +891,6 @@ def listar_citas(business_id):
         cursor.execute("""
             SELECT id, cliente, servicio, precio, fecha, estado, creado
             FROM citas WHERE business_id = %s ORDER BY id DESC
-        """, (business_id,))
-        return cursor.fetchall()
-    finally:
-        cursor.close()
-        conn.close()
-
-
-def listar_citas_con_profesional(business_id):
-    conn = conectar()
-    cursor = conn.cursor()
-    try:
-        cursor.execute("""
-            SELECT c.id, c.cliente, c.servicio, c.precio, c.fecha, c.estado, c.creado,
-                   c.profesional_id, p.nombre
-            FROM citas c
-            LEFT JOIN profesionales p ON p.id = c.profesional_id
-            WHERE c.business_id = %s
-            ORDER BY c.id DESC
         """, (business_id,))
         return cursor.fetchall()
     finally:
