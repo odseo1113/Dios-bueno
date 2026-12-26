@@ -58,6 +58,18 @@ def create_app():
     except Exception as e:
         print("❌ Error cargando automatizacion_multi:", e)
 
+    # 🔥 EXTENSIÓN ADITIVA (nichos, conjuntos/trasteos, cuotas SMS, descansos, walk-in, sesiones)
+    try:
+        from extension_nichos_y_cuotas import inicializar_extension_segura
+        with app.app_context():
+            try:
+                inicializar_extension_segura()
+                print("✅ Extensión de nichos y cuotas verificada correctamente")
+            except Exception as e:
+                print("⚠️ Aviso extensión nichos/cuotas:", e)
+    except Exception as e:
+        print("⚠️ Extensión nichos/cuotas no cargada:", e)
+
     print("🔥 RUTAS REGISTRADAS:")
     print(app.url_map)
 
