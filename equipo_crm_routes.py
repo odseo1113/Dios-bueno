@@ -1,5 +1,6 @@
 import os
 from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
 from flask import Blueprint, Response, jsonify, request, session
 import psycopg2
 
@@ -22,36 +23,10 @@ def _conn():
 
 
 def _fecha_bogota_hoy() -> date:
-    return (datetime.utcnow() + timedelta(hours=-5)).date()
-
-
-def _autorizado(tenant_id: int) -> bool:
-    # 1) Sesión activa de Flask (admin o dueño del negocio/tenant)
-    if session.get("admin") or session.get("es_admin"):
-        return True
-
-    sesion_biz = session.get("business_id") or session.get("tenant_id")
-    if sesion_biz is not None:
-        try:
-            if int(sesion_biz) == int(tenant_id) and (
-                session.get("usuario") or session.get("negocio_id") or session.get("logged_in")
-            ):
-                return True
-        except (TypeError, ValueError):
-            pass
-
-    # 2) Token por cabecera, query o JSON + validación de extensión
-    body = request.get_json(silent=True) or {}
-    token = (
-        request.headers.get("X-Tenant-Token")
-        or request.args.get("token")
-        or body.get("token")
-        or ""
-    ).strip()
-    es_admin = str(request.headers.get("X-Admin", "")).lower() in ("1", "true", "yes")
-    if not token and not es_admin:
-        return False
-    return verificar_y_renovar_sesion_tenant(int(tenant_id), token, es_admin=es_admin)
+    try:
+        return datetime.now(ZoneInfo("America/Bogota")).date()
+    except Exception:
+        return (datetime.utcnow() + timedelta(hours=-5)).date()
 
 
 def _leer_payload() -> dict:
@@ -61,6 +36,53 @@ def _leer_payload() -> dict:
     if request.form:
         return request.form.to_dict()
     return {}
+
+
+def _autorizado(tenant_id: int) -> bool:
+    # 1) Sesión activa de administrador
+    if session.get("admin") or session.get("es_admin") or session.get("admin_ok"):
+        return True
+
+    # 2) Sesión activa del dueño del negocio/tenant (soporta distintas claves de login)
+    sesion_activa = any(
+        bool(session.get(k))
+        for k in (
+            "usuario",
+            "logged_in",
+            "negocio_logueado",
+            "negocio_id",
+            "tenant_id",
+            "business_id",
+        )
+    )
+    if sesion_activa:
+        for clave in ("business_id", "tenant_id", "negocio_id"):
+            val = session.get(clave)
+            if val is not None:
+                try:
+                    if int(val) == int(tenant_id):
+                        return True
+                except (TypeError, ValueError):
+                    if str(val).strip() == str(tenant_id):
+                        return True
+
+    # 3) Token por cabecera, query o JSON + validación de extensión
+    body = _leer_payload()
+    token = (
+        request.headers.get("X-Tenant-Token")
+        or request.args.get("token")
+        or body.get("token")
+        or ""
+    ).strip()
+    es_admin = str(request.headers.get("X-Admin", "")).lower() in ("1", "true", "yes")
+    if not token and not es_admin:
+        return False
+    try:
+        return bool(
+            verificar_y_renovar_sesion_tenant(int(tenant_id), token, es_admin=es_admin)
+        )
+    except Exception:
+        return False
 
 
 @equipo_bp.route("/negocio/<int:tenant_id>/equipo/panel", methods=["GET"])
@@ -149,7 +171,12 @@ def panel_equipo_crm(tenant_id: int):
     if (TOKEN) headers["X-Tenant-Token"] = TOKEN;
 
     const fechaInput = document.getElementById("fecha-consulta");
-    const hoyLocal = new Date(Date.now() - 5 * 3600 * 1000).toISOString().slice(0, 10);
+    const hoyLocal = new Intl.DateTimeFormat("en-CA", {{
+      timeZone: "America/Bogota",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }}).format(new Date());
     fechaInput.value = hoyLocal;
 
     function setMsg(text, err = false) {{
@@ -164,9 +191,21 @@ def panel_equipo_crm(tenant_id: int):
       return `${{base}}?fecha=${{f}}${{t}}`;
     }}
 
+    async function apiFetch(url, opts = {{}}) {{
+      const resp = await fetch(url, {{
+        credentials: "same-origin",
+        headers,
+        ...opts,
+      }});
+      const text = await resp.text();
+      let data = {{}};
+      try {{ data = text ? JSON.parse(text) : {{}}; }} catch (_) {{ data = {{ ok: false, error: text || `HTTP ${{resp.status}}` }}; }}
+      if (!resp.ok && data.ok === undefined) data.ok = false;
+      return data;
+    }}
+
     async function cargarEquipo() {{
-      const r = await fetch(urlConToken(`/negocio/${{TENANT_ID}}/equipo`), {{ headers }});
-      const data = await r.json();
+      const data = await apiFetch(urlConToken(`/negocio/${{TENANT_ID}}/equipo`));
       const box = document.getElementById("lista-equipo");
       const sel = document.getElementById("walkin-prof");
       if (!data.ok) {{
@@ -206,10 +245,9 @@ def panel_equipo_crm(tenant_id: int):
     }}
 
     async function toggleActivo(profId, activo) {{
-      const r = await fetch(`/negocio/${{TENANT_ID}}/equipo/${{profId}}/estado`, {{
-        method: "POST", headers, body: JSON.stringify({{ activo }})
+      const out = await apiFetch(`/negocio/${{TENANT_ID}}/equipo/${{profId}}/estado`, {{
+        method: "POST", body: JSON.stringify({{ activo }})
       }});
-      const out = await r.json();
       if (out.ok) {{ setMsg("Estado actualizado."); cargarEquipo(); }}
       else setMsg(out.error || "No se pudo actualizar.", true);
     }}
@@ -217,10 +255,9 @@ def panel_equipo_crm(tenant_id: int):
     async function descansoHoy(profId) {{
       const fecha = fechaInput.value || hoyLocal;
       const motivo = prompt("Motivo del descanso (ej. permiso, incapacidad):", "permiso") || "descanso";
-      const r = await fetch(`/negocio/${{TENANT_ID}}/equipo/${{profId}}/descanso-puntual`, {{
-        method: "POST", headers, body: JSON.stringify({{ fecha, motivo }})
+      const out = await apiFetch(`/negocio/${{TENANT_ID}}/equipo/${{profId}}/descanso-puntual`, {{
+        method: "POST", body: JSON.stringify({{ fecha, motivo }})
       }});
-      const out = await r.json();
       if (out.ok) {{ setMsg("Descanso registrado para " + fecha); cargarEquipo(); }}
       else setMsg(out.error || "No se pudo registrar descanso.", true);
     }}
@@ -234,10 +271,9 @@ def panel_equipo_crm(tenant_id: int):
         horario_fin_jornada: document.getElementById("prof-fin").value,
         modo_asignacion: document.getElementById("prof-modo").value,
       }};
-      const r = await fetch(`/negocio/${{TENANT_ID}}/equipo`, {{
-        method: "POST", headers, body: JSON.stringify(payload)
+      const out = await apiFetch(`/negocio/${{TENANT_ID}}/equipo`, {{
+        method: "POST", body: JSON.stringify(payload)
       }});
-      const out = await r.json();
       if (out.ok) {{ e.target.reset(); setMsg("Profesional agregado."); cargarEquipo(); }}
       else setMsg(out.error || "Error al guardar.", true);
     }});
@@ -253,10 +289,9 @@ def panel_equipo_crm(tenant_id: int):
         monto: Number(document.getElementById("walkin-monto").value || 0),
         fecha: fechaInput.value || hoyLocal,
       }};
-      const r = await fetch(`/negocio/${{TENANT_ID}}/equipo/walk-in`, {{
-        method: "POST", headers, body: JSON.stringify(payload)
+      const out = await apiFetch(`/negocio/${{TENANT_ID}}/equipo/walk-in`, {{
+        method: "POST", body: JSON.stringify(payload)
       }});
-      const out = await r.json();
       if (out.ok) {{ setMsg("Walk-in registrado."); cargarEquipo(); }}
       else setMsg(out.error || "Error al registrar walk-in.", true);
     }});
