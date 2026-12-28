@@ -70,6 +70,14 @@ def create_app():
     except Exception as e:
         print("⚠️ Extensión nichos/cuotas no cargada:", e)
 
+    # 🔥 BLUEPRINT EQUIPO CRM (alta de profesionales, descansos y resumen diario)
+    try:
+        from equipo_crm_routes import equipo_bp
+        app.register_blueprint(equipo_bp)
+        print("✅ Blueprint de equipo CRM registrado")
+    except Exception as e:
+        print("⚠️ Aviso equipo_crm_routes:", e)
+
     print("🔥 RUTAS REGISTRADAS:")
     print(app.url_map)
 
